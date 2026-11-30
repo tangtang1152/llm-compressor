@@ -23,6 +23,7 @@ class SmoothMapping:
     heads: int = 1
     value_dim: int = 0
     key_dim: int = 0
+    source_weight_offset: float = 0.0
 
     @property
     def targets(self):
@@ -152,9 +153,25 @@ def apply_scales(model: nn.Module, mapping: SmoothMapping, scale: torch.Tensor):
     finish_transform_phase(error, f"FlexSmooth commit scales: {mapping.source}")
 
 
+def scale_norm_weight(
+    weight: torch.Tensor, scale: torch.Tensor, offset: float = 0.0
+) -> torch.Tensor:
+    """Scale an affine norm parameter, including offset-norm parameterizations.
+
+    Standard norms store gamma directly. Qwen3.5 stores gamma - 1, so the
+    effective gamma must be divided by ``scale`` before converting back.
+    """
+    factor = scale.reciprocal()
+    if offset:
+        return (weight + offset) * factor - offset
+    return weight * factor
+
+
 def _prepare_scale_updates(model, mapping, scale):
     if not torch.isfinite(scale).all() or not (scale > 0).all():
         raise ValueError("FlexSmooth scales must be finite and positive")
+    if mapping.source_weight_offset and mapping.kind != "norm-linear":
+        raise ValueError("Norm weight offsets are only valid for norm-linear mappings")
     pending = []
     for name in mapping.targets:
         module = model.get_submodule(name)
@@ -172,7 +189,12 @@ def _prepare_scale_updates(model, mapping, scale):
                     :, mapping.key_dim :
                 ] = local.reshape(mapping.heads, mapping.value_dim).reciprocal()
                 factor = factor[:, None]
-            updated = module.weight.detach() * factor
+            if name == mapping.source and mapping.kind == "norm-linear":
+                updated = scale_norm_weight(
+                    module.weight.detach(), local, mapping.source_weight_offset
+                )
+            else:
+                updated = module.weight.detach() * factor
             if not torch.isfinite(updated).all():
                 raise ValueError(f"Nonfinite smoothed weight: {name}")
             pending.append((module, "weight", updated))
