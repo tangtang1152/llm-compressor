@@ -119,3 +119,59 @@ def test_chat_and_text_split_into_token_ids(tmp_path):
     calibration, validation = split_records(path, tokenizer)
     assert len(calibration) == len(validation) == 1
     assert sorted([calibration[0][2], validation[0][2]]) == [[0], [1]]
+
+
+def test_layer_shards_keep_ragged_splits_and_verify_on_demand(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    import pytest
+
+    from .run import load_capture
+    from .search import QwenObjective, search
+    from .storage import file_sha256, tensor_hash
+
+    model = Qwen3_5ForConditionalGeneration().eval()
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}")
+    (model_dir / "model.safetensors").write_bytes(b"test-model-files")
+    index = tmp_path / "cache.json"
+    splits = [
+        [("cal-1", "a", [1, 2, 3]), ("cal-2", "b", [4])],
+        [("val-1", "c", [5, 6])],
+    ]
+    result = capture(
+        model, splits, index, layers=[3, 7], tokens=1, context=1,
+        model_path=model_dir, dataset_hashes={"calibration": "cal", "validation": "val"},
+    )
+    assert result["model_files"]["model.safetensors"] == hashlib.sha256(b"test-model-files").hexdigest()
+    assert [(r["sample_id"], r["offset"], r["length"]) for r in result["samples"]["calibration"]] == [
+        ("cal-1", 0, 3), ("cal-2", 3, 1),
+    ]
+    cache = load_capture(index)
+    group = cache["groups"]["model.language_model.layers.3.input_layernorm"]
+    assert group["calibration"].shape == (4, 32)
+    assert group["validation"].shape == (2, 32)
+    assert group["sample_sha256"]["calibration"] == [
+        tensor_hash(group["calibration"][:3]), tensor_hash(group["calibration"][3:]),
+    ]
+    shard = tmp_path / "layers/3/validation.bin"
+    assert shard.stat().st_size == 2 * 32 * 4
+    assert group["hashes"]["validation"] == file_sha256(shard)
+    shard.write_bytes(bytes(shard.stat().st_size))
+
+    # Search reads only calibration + weight, including on the normal mapping loop.
+    calls = []
+    def fixed_candidate(self, proxy, activation):
+        calls.append((proxy, activation))
+        metrics = self.assess(torch.ones(32), proxy, activation)
+        return dict(alpha=0.0, beta=0.0, loss=metrics["nrmse"])
+
+    monkeypatch.setattr(QwenObjective, "search", fixed_candidate)
+    args = SimpleNamespace(device="cpu", batch=1, rows=16, proxies=["MXFP8"],
+                           activation_cache=True, cache_mib=1, cache_dir=tmp_path)
+    found = search(cache, args)
+    assert len(found["groups"]) == 2 and calls == [("MXFP8", False), ("MXFP8", True)] * 2
+    with pytest.raises(ValueError, match="tensor hash"):
+        cache["groups"]["model.language_model.layers.3.input_layernorm"]["validation"]

@@ -100,3 +100,52 @@ to MXFP8 only and reuses the existing 42-candidate W-only/W+A implementation.
 The existing evaluation reports both MXFP4 and MXFP8 reconstruction metrics;
 P0 conclusions must be based on the MXFP8 target corresponding to the selected
 proxy. No real Qwen3.8 NPU capture or search is claimed by this code change.
+
+### Prepared datasets and layer shards
+
+Pass `--dataset-dir /mnt/share/t50065065/weight/qwen3_8_datasets` in place
+of `--data` for the formal capture. This mode reads the two prepared JSONL
+manifests and their token files, verifies each sample ID, token hash, length
+and unpadded mask, and uses all tokens in their original split. The token and
+context limits apply only to the older single-corpus `--data` mode.
+
+Use the resulting `cache.json` as `--cache` for search and evaluate. The index
+is published after all shards have been completed. Each layer directory holds
+one concatenated Q/K/V weight tensor and separate calibration and validation
+activation files. The three projections must receive identical inputs before
+one sample is appended. Samples are contiguous rows in capture order. The
+index records sample IDs, row offsets, actual lengths, token hashes, split
+dataset hashes, model config and checkpoint file hashes, tensor dtype and
+shape information, and SHA-256 for each shard and each activation sample.
+The pinned P0 schema-1 capture is also accepted.
+
+| Split | Samples | Tokens | BF16 activations across 16 layers |
+| --- | ---: | ---: | ---: |
+| Calibration | 58 | 129695 | 19.79 GiB |
+| Validation | 32 | 136146 | 20.77 GiB |
+
+The 40.56 GiB total covers shared activations alone (`tokens × 5120 × 2 × 16`
+bytes). The 16 concatenated weight tensors add 2.19 GiB. Search verifies and
+memory-maps the current calibration and weight shards on first access. It keeps
+one layer's CPU reference outputs at a time (about 3.46 GiB at the formal
+calibration size). Capture runs each prepared sample at its true length;
+attention workspace still depends on the longest sample.
+
+### Candidate-local QDQ reuse
+
+Search defaults to the historical P1 slab-major evaluator. Each weight slab is
+scaled and QDQ'd once per candidate and reused for all token batches. W-only
+does no activation QDQ. In W+A, each scaled and QDQ'd activation batch serves
+all weight slabs. Each assessment creates its own store, scoped to the current
+mapping, candidate, proxy and quantization specification.
+
+`--cache-mib` (default 64) sets the activation-cache payload budget. When the
+whole mapping fits, batches stay on the execution device. Otherwise, batches
+are written and read individually in a private temporary directory and removed
+after the candidate, including on failure. The batch itself must fit the
+budget. `--cache-dir` selects an existing parent for these temporary files.
+For the formal calibration split, allow about 1.24 GiB of scratch per concurrent
+candidate plus serialization overhead. This budget excludes weight slabs,
+reference outputs, GEMM workspace and CT's own temporaries. Use
+`--no-activation-cache` to measure the same slab-major computation with reuse
+disabled.

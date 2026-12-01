@@ -21,6 +21,7 @@ from experiments.flexsmooth_proxy.core import (
     validate_cache,
 )
 from .manifest import resolved_manifest
+from .storage import SPLITS, ShardWriter, checkpoint_hashes, file_sha256, object_hash
 
 
 class _CaptureTokenizer:
@@ -40,14 +41,6 @@ def split_records(path, tokenizer, seed=42):
     return split_proxy_records(path, _CaptureTokenizer(tokenizer), seed)
 
 
-def file_sha256(path):
-    hasher = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            hasher.update(block)
-    return hasher.hexdigest()
-
-
 def capture_source_hashes():
     """Fingerprint every Qwen-specific and shared capture dependency."""
     experiment_dir = Path(__file__).parent
@@ -55,6 +48,8 @@ def capture_source_hashes():
     mapping_dir = Path(qwen35_mapping.__file__).parent
     source_paths = {
         "capture.py": experiment_dir / "capture.py",
+        "calibration.py": experiment_dir / "calibration.py",
+        "storage.py": experiment_dir / "storage.py",
         "offload.py": experiment_dir / "offload.py",
         "manifest.py": experiment_dir / "manifest.py",
         "run.py": experiment_dir / "run.py",
@@ -83,8 +78,12 @@ def capture(
     seed=42,
     sequential=False,
     loading=None,
+    dataset_hashes=None,
+    calibration_only=False,
+    resume=False,
 ):
-    if tokens < 1 or context < 1:
+    sharded = Path(output).suffix == ".json"
+    if not sharded and (tokens < 1 or context < 1):
         raise ValueError("Positive tokens/context required")
     if model.training or any(
         getattr(model.config, key, None)
@@ -94,38 +93,60 @@ def capture(
             "Capture requires an eval, untransformed, unquantized baseline"
         )
 
-    if len(splits) != 2:
-        raise ValueError("Exactly calibration and validation splits are required")
+    split_names = ("calibration",) if calibration_only else SPLITS
+    if calibration_only and not (sharded and sequential):
+        raise ValueError("Calibration-only requires prepared data and sequential capture")
+    if len(splits) != len(split_names):
+        raise ValueError("Unexpected number of input splits")
     manifest = resolved_manifest(model)
     plan = qwen35_full_attention_qkv_mappings(model, layers)
     if len(plan) != len({mapping.source for mapping in plan}):
         raise ValueError("Duplicate Qwen mapping source")
-    if set(record[1] for record in splits[0]) & set(record[1] for record in splits[1]):
+    if len(splits) == 2 and set(record[1] for record in splits[0]) & set(record[1] for record in splits[1]):
         raise ValueError("Calibration/validation document overlap")
 
-    prepared = []
-    for records in splits:
+    prepared, samples = [], {}
+    for split, records in zip(split_names, splits):
         batches, identities = [], []
-        for _, key, ids in records:
-            remaining = tokens - len(identities)
-            if not remaining:
-                break
-            ids = ids[: min(context, remaining)]
+        samples[split] = []
+        offset = 0
+        for record in records:
+            sample_id, key, ids = record[:3]
+            if not sharded:
+                ids = ids[: min(context, tokens - offset)]
             if not ids:
                 continue
             input_ids = torch.tensor([ids], dtype=torch.long)
-            batches.append(
-                dict(input_ids=input_ids, attention_mask=torch.ones_like(input_ids))
-            )
-            identities.extend(f"{key}:{position}" for position in range(len(ids)))
-        if len(identities) != tokens:
-            raise ValueError(
-                f"Insufficient independent split tokens: {len(identities)}/{tokens}"
-            )
+            mask = torch.tensor([record[3]], dtype=torch.long) if calibration_only else torch.ones_like(input_ids)
+            batches.append(dict(input_ids=input_ids, attention_mask=mask))
+            if sharded:
+                samples[split].append(dict(
+                    sample_id=sample_id, token_sha256=key, offset=offset, length=len(ids)
+                ))
+            else:
+                identities.extend(f"{key}:{position}" for position in range(len(ids)))
+            offset += len(ids)
+            if not sharded and offset == tokens:
+                break
+        if not batches or (not sharded and offset != tokens):
+            raise ValueError(f"Insufficient independent split tokens: {offset}/{tokens}")
         prepared.append((batches, identities))
-    if len(prepared) != 2:
-        raise ValueError("Exactly calibration and validation splits are required")
 
+    writer = None
+    if sharded:
+        if not dataset_hashes or set(dataset_hashes) != set(split_names):
+            raise ValueError("Sharded captures require the selected dataset hashes")
+        model_files = checkpoint_hashes(model_path)
+        if calibration_only:
+            from .calibration import CalibrationWriter, runtime
+            identity = dict(model_files=model_files, dataset_hashes=dataset_hashes,
+                            sources=capture_source_hashes(), samples=samples,
+                            layers=[m.source for m in plan], runtime=runtime(device),
+                            loading={k: v for k, v in (loading or {}).items() if k != "offload_folder"},
+                            seed=seed)
+            writer = CalibrationWriter(output, samples, identity, resume)
+        else:
+            writer = ShardWriter(output, samples)
     groups = {}
     for mapping in plan:
         weights = []
@@ -135,17 +156,25 @@ def capture(
                 weights.append(module.weight.detach().cpu().clone())
         if len({weight.dtype for weight in weights}) != 1:
             raise ValueError(f"{mapping.source}: Q/K/V weight dtypes differ")
-        groups[mapping.source] = dict(
+        group = dict(
             consumers=list(mapping.consumers),
             consumer_rows=[len(weight) for weight in weights],
             source_weight_offset=mapping.source_weight_offset,
-            weight=torch.cat(weights),
         )
+        weight = torch.cat(weights)
+        if not torch.isfinite(weight).all():
+            raise ValueError(f"{mapping.source}: nonfinite QKV weights")
+        if writer:
+            writer.weight(mapping, weight, group)
+        else:
+            groups[mapping.source] = dict(group, weight=weight)
+        del weight, weights
 
     sync(device)
     start = time.perf_counter()
     execution = []
-    for split, (batches, identities) in zip(("calibration", "validation"), prepared):
+    consumers = {mapping.source: mapping.consumers for mapping in plan}
+    for split, (batches, identities) in zip(split_names, prepared):
         collected = {mapping.source: [] for mapping in plan}
         first_inputs = {}
         seen = set()
@@ -153,7 +182,8 @@ def capture(
         if sequential:
             from .offload import QwenSequentialRunner
 
-            runner = QwenSequentialRunner(model, batches, plan, device)
+            if not writer:
+                runner = QwenSequentialRunner(model, batches, plan, device)
         execution.append(
             dict(split=split, subgraphs=len(runner.subgraphs) if runner else None)
         )
@@ -192,6 +222,11 @@ def capture(
                         "input tensors"
                     )
 
+                if writer and all(
+                    (source, name, current_batch[0]) in seen for name in consumers[source]
+                ):
+                    writer.activation(source, split, current_batch[0], first_inputs.pop(key))
+
             return receive
 
         try:
@@ -202,7 +237,23 @@ def capture(
                             hook(mapping.source, consumer), with_kwargs=True
                         )
                     )
-            if runner:
+            if sequential and writer:
+                initial = len(writer.history) if calibration_only else 0
+                for index in range(initial, len(batches)):
+                    batch = batches[index]
+                    if calibration_only:
+                        sample_start = time.perf_counter()
+                        if torch.device(device).type == "npu":
+                            torch.npu.reset_peak_memory_stats(device)
+                    runner = QwenSequentialRunner(model, [batch], plan, device)
+                    runner.run([batch], lambda _, index=index: before_batch(index))
+                    execution[-1]["subgraphs"] = len(runner.subgraphs)
+                    if calibration_only:
+                        sync(device)
+                        writer.commit(index, memory(device), time.perf_counter() - sample_start, len(runner.subgraphs))
+                if calibration_only:
+                    execution[-1]["subgraphs"] = writer.history[-1]["subgraphs"]
+            elif runner:
                 runner.run(batches, before_batch)
             else:
                 for index, batch in enumerate(batches):
@@ -213,20 +264,21 @@ def capture(
                     )
 
             for mapping in plan:
-                for batch_index in range(len(batches)):
+                for batch_index in range(initial if calibration_only else 0, len(batches)):
                     for consumer in mapping.consumers:
                         if (mapping.source, consumer, batch_index) not in seen:
                             raise ValueError(
                                 f"Missing Qwen consumer input: {mapping.source} -> "
                                 f"{consumer}, batch={batch_index}"
                             )
-                    collected[mapping.source].append(
-                        first_inputs[(mapping.source, batch_index)]
-                    )
+                    if not writer:
+                        collected[mapping.source].append(first_inputs[(mapping.source, batch_index)])
         finally:
             for handle in handles:
                 handle.remove()
 
+        if writer:
+            continue
         for mapping in plan:
             group = groups[mapping.source]
             group[split] = torch.cat(collected[mapping.source]).to(
@@ -237,6 +289,7 @@ def capture(
     sync(device)
     cache = dict(
         schema=1,
+        execution_device=str(device),
         capture_backend="sequential" if sequential else "direct",
         execution=execution,
         loading=loading,
@@ -251,6 +304,10 @@ def capture(
         provenance=provenance(),
         experiment_manifest=manifest,
     )
+    if writer:
+        cache.update(dataset_hashes=dataset_hashes, data_sha256=object_hash(dataset_hashes),
+                     model_files=model_files, model_sha256=object_hash(model_files))
+        return writer.finish(cache)
     validate_cache(cache)
     for group in groups.values():
         group["hashes"] = {

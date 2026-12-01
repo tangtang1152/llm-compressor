@@ -42,19 +42,29 @@ class Sections:
 
 @torch.no_grad()
 def assess(
-    objective, scale, proxy, activation, optimized=True, profile=None, cache_mib=64
+    objective,
+    scale,
+    proxy,
+    activation,
+    optimized=True,
+    profile=None,
+    cache_mib=64,
+    *,
+    batch_store=None,
+    device_reduce=False,
 ):
-    """One candidate, device-resident token batches; no cross-candidate cache.
+    """Assess one candidate using a private store of scaled activation batches.
 
     Preserve storage-dtype scaling on CPU, CT QDQ on execution device, original
-    weight-major GEMM order and CPU FP64 loss accumulation. Refuse cache budgets
-    rather than silently change loop order or repeatedly spill across devices.
+    weight-major GEMM order and CPU FP64 loss accumulation. The default store
+    resides on the execution device. An explicit batch_store owns its budget
+    and returns batches on that device.
     """
     o = objective
     needed = o.x.numel() * o.x.element_size()
-    if optimized and needed > cache_mib * 1024**2:
+    if optimized and batch_store is None and needed > cache_mib * 1024**2:
         raise ValueError(f"Activation cache needs {needed} bytes; increase --cache-mib")
-    cache = {}
+    cache = {} if batch_store is None else batch_store
     counts = profile.counts if profile else Counter()
 
     def section(name):
@@ -70,6 +80,11 @@ def assess(
                 value = qdq(value, proxy, "input_activations")
             return value
 
+    if device_reduce:
+        # Experimental FP32 per-tile sums; only candidate scalars cross back to CPU.
+        if not hasattr(o, "_device_reference"):
+            o._device_reference = o.reference.to(o.device)
+        contributions = []
     error = energy = 0.0
     max_abs = 0.0
     for j in range(0, len(o.w), o.rows):
@@ -82,9 +97,11 @@ def assess(
                 wd = qdq(wd, proxy)
         for i in range(0, len(o.x), o.batch):
             if optimized:
-                if i not in cache:
-                    cache[i] = activation_batch(i)
-                xd = cache[i]
+                if i in cache:
+                    xd = cache[i]
+                else:
+                    xd = activation_batch(i)
+                    cache[i] = xd
             else:
                 xd = activation_batch(i)
             with section("gemm"):
@@ -92,6 +109,11 @@ def assess(
                 output = xd @ wd.T
             with section("output_transfer_loss"):
                 counts["output_to_cpu"] += 1
+                if device_reduce:
+                    r = o._device_reference[i : i + o.batch, j : j + o.rows].float()
+                    delta = r - output.float()
+                    contributions.append(torch.stack((delta.square().sum(), r.square().sum(), delta.abs().max())))
+                    continue
                 y = output.cpu().double()
                 r = o.reference[i : i + o.batch, j : j + o.rows].double()
                 if not torch.isfinite(y).all():
@@ -106,6 +128,11 @@ def assess(
                 energy += r.square().sum().item()
                 max_abs = max(max_abs, (r - y).abs().max().item())
                 del output
+    if device_reduce:
+        totals = torch.stack(contributions)
+        error, energy, max_abs = torch.stack((totals[:,0].sum(), totals[:,1].sum(), totals[:,2].max())).cpu().tolist()
+        if not all(map(math.isfinite, (error, energy, max_abs))):
+            return dict(mse=math.inf, nmse=math.inf, nrmse=math.inf, max_abs=math.inf, finite=False)
     nmse = error / (energy + 1e-30)
     return dict(
         mse=error / o.reference.numel(),
