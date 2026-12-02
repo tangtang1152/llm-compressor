@@ -149,3 +149,71 @@ candidate plus serialization overhead. This budget excludes weight slabs,
 reference outputs, GEMM workspace and CT's own temporaries. Use
 `--no-activation-cache` to measure the same slab-major computation with reuse
 disabled.
+
+## Validation Block Forward: frozen-scale full-attention evaluation
+
+The numerical path remains in `block_forward.py`, `block_forward_core.py`, and
+`block_mapping.py`. The runtime wrapper below only changes result metadata,
+worker scheduling, checkpoint attribution, and execution reporting. It reuses
+the frozen Search scales and the captured Validation activations.
+
+Use the shared runtime entry point for all stages:
+
+```bash
+python -m experiments.qwen38_flexsmooth.block_forward_runtime prepare \
+  --output /path/to/block-forward \
+  --validation /path/to/validation/cache.json \
+  --calibration /path/to/calibration/cache.json \
+  --search /path/to/search/search.pt \
+  --dataset /path/to/prepared-datasets
+
+python -m experiments.qwen38_flexsmooth.block_forward_runtime gate \
+  --output /path/to/block-forward
+
+# Two physical NPUs
+python -m experiments.qwen38_flexsmooth.block_forward_runtime run \
+  --output /path/to/block-forward --cards 4 5
+
+# Four physical NPUs; add --resume when continuing an existing run
+python -m experiments.qwen38_flexsmooth.block_forward_runtime run \
+  --output /path/to/block-forward --cards 4 5 6 7 --resume
+```
+
+The compatibility launcher `experiments/qwen38_flexsmooth/scripts/run-two.py`
+defaults to physical NPUs 4 and 5, accepts `--cards` to override that list, and
+no longer reads an external `resume-smoke.txt` file. It resumes existing
+checkpoints by default; pass `--no-resume` to refuse existing output.
+
+Each newly written mapping checkpoint records the physical NPU, worker PID,
+phase, complete mapping assignment, and a digest of that attribution.
+`execution_manifest.json` records the requested and actually used physical
+NPUs, worker process exit codes, log paths, mapping-to-worker attribution,
+frozen input/manifest hashes, and the runtime source hash. Checkpoints created
+by the older launcher remain resumable; because they lack worker metadata,
+their physical NPU attribution is explicitly marked as unavailable rather
+than inferred.
+
+Formal mapping results use `cache_parity_status` with `passed` or `not_run`.
+The companion `cache_parity` field is `true` when the independent uncached
+comparison ran and passed, and `null` when it was not run. A failed comparison
+still raises and cannot be published as a completed mapping. The independent
+Cache Parity preflight remains recorded separately under `preflight/`.
+
+The wrapper deliberately leaves the original numerical modules and their
+source fingerprints unchanged. It does not change the six evaluation modes,
+QDQ implementation, frozen scales, document prefixes, or attention execution.
+
+
+To normalize existing legacy mapping checkpoints without rerunning any NPU
+work, first perform a dry run and then explicitly apply the migration:
+
+```bash
+python -m experiments.qwen38_flexsmooth.migrate_cache_parity \
+  --output /path/to/block-forward --phase both
+python -m experiments.qwen38_flexsmooth.migrate_cache_parity \
+  --output /path/to/block-forward --phase both --apply
+```
+
+The migration verifies each checkpoint digest, backs up every changed JSON
+file, changes only the parity metadata and its digest, and regenerates
+`SHA256SUMS`.
