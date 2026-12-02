@@ -53,6 +53,7 @@ def capture_source_hashes():
         "offload.py": experiment_dir / "offload.py",
         "manifest.py": experiment_dir / "manifest.py",
         "run.py": experiment_dir / "run.py",
+        "validation_prefix.py": experiment_dir / "validation_prefix.py",
         "qwen35.py": Path(qwen35_mapping.__file__),
         "mappings.py": mapping_dir / "mappings.py",
         "shared_capture.py": shared_dir / "capture.py",
@@ -62,6 +63,17 @@ def capture_source_hashes():
         name: hashlib.sha256(path.read_bytes()).hexdigest()
         for name, path in source_paths.items()
     }
+
+
+class _PreflightWriter:
+    """Exercise the usual projection hooks and release each activation without publishing shards."""
+
+    def weight(self, mapping, weight, group):
+        pass
+
+    def activation(self, source, split, index, tensor):
+        if tensor.dtype != torch.bfloat16 or not torch.isfinite(tensor).all():
+            raise ValueError(f"Invalid preflight activation at {source}")
 
 
 @torch.no_grad()
@@ -81,6 +93,9 @@ def capture(
     dataset_hashes=None,
     calibration_only=False,
     resume=False,
+    validation_only=False,
+    validation_prefix=None,
+    preflight=False,
 ):
     sharded = Path(output).suffix == ".json"
     if not sharded and (tokens < 1 or context < 1):
@@ -94,12 +109,20 @@ def capture(
         )
 
     split_names = ("calibration",) if calibration_only else SPLITS
+    if validation_only:
+        if calibration_only or not sharded or not sequential or resume or layers is not None:
+            raise ValueError("Validation-only requires a fresh full sequential sharded capture")
+        split_names = ("validation",)
     if calibration_only and not (sharded and sequential):
         raise ValueError("Calibration-only requires prepared data and sequential capture")
     if len(splits) != len(split_names):
         raise ValueError("Unexpected number of input splits")
+    if (preflight or validation_prefix is not None) and not validation_only:
+        raise ValueError("Validation prefix and preflight require validation-only capture")
     manifest = resolved_manifest(model)
     plan = qwen35_full_attention_qkv_mappings(model, layers)
+    if validation_only and len(plan) != 16:
+        raise ValueError("Expected 16 validation QKV mappings")
     if len(plan) != len({mapping.source for mapping in plan}):
         raise ValueError("Duplicate Qwen mapping source")
     if len(splits) == 2 and set(record[1] for record in splits[0]) & set(record[1] for record in splits[1]):
@@ -136,8 +159,10 @@ def capture(
     if sharded:
         if not dataset_hashes or set(dataset_hashes) != set(split_names):
             raise ValueError("Sharded captures require the selected dataset hashes")
-        model_files = checkpoint_hashes(model_path)
-        if calibration_only:
+        model_files = None if preflight else checkpoint_hashes(model_path)
+        if preflight:
+            writer = _PreflightWriter()
+        elif calibration_only:
             from .calibration import CalibrationWriter, runtime
             identity = dict(model_files=model_files, dataset_hashes=dataset_hashes,
                             sources=capture_source_hashes(), samples=samples,
@@ -154,6 +179,8 @@ def capture(
             module = model.get_submodule(name)
             with align_module_device(module):
                 weights.append(module.weight.detach().cpu().clone())
+        if validation_only and any(weight.dtype != torch.bfloat16 for weight in weights):
+            raise ValueError("Validation-only capture requires BF16 weights")
         if len({weight.dtype for weight in weights}) != 1:
             raise ValueError(f"{mapping.source}: Q/K/V weight dtypes differ")
         group = dict(
@@ -287,6 +314,9 @@ def capture(
             group[split + "_ids"] = identities
 
     sync(device)
+    if preflight:
+        return dict(execution=execution, mappings=len(plan), sample=samples["validation"][0],
+                    memory=memory(device), forward_seconds=time.perf_counter()-start)
     cache = dict(
         schema=1,
         execution_device=str(device),
@@ -307,6 +337,8 @@ def capture(
     if writer:
         cache.update(dataset_hashes=dataset_hashes, data_sha256=object_hash(dataset_hashes),
                      model_files=model_files, model_sha256=object_hash(model_files))
+        if validation_prefix is not None:
+            cache["validation_prefix"] = validation_prefix
         return writer.finish(cache)
     validate_cache(cache)
     for group in groups.values():

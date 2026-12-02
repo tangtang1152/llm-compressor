@@ -9,6 +9,7 @@ import contextlib
 import json
 import math
 import os
+import time
 from pathlib import Path
 
 import torch
@@ -41,9 +42,18 @@ def _capture(args, output: Path):
             "Qwen3.8 capture currently requires one process; do not use torchrun"
         )
 
+    validation_prefix = None
     dataset_hashes = None
     if args.dataset_dir:
-        if args.calibration_only:
+        if args.validation_only:
+            splits, dataset_hashes = prepared_splits(args.dataset_dir, ("validation",), include_masks=False)
+            if args.max_validation_seq_len is not None:
+                from .validation_prefix import prefix_view
+                records = splits[0]
+                longest = max(range(len(records)), key=lambda i: len(records[i][2]))
+                retained, validation_prefix = prefix_view(records, dataset_hashes["validation"], args.max_validation_seq_len)
+                splits = [[retained[longest]] if args.preflight_only else retained]
+        elif args.calibration_only:
             splits, dataset_hashes = prepared_splits(args.dataset_dir, ("calibration",), include_masks=True)
             records = splits[0]
             longest = max(range(len(records)), key=lambda i: len(records[i][2]))
@@ -64,6 +74,11 @@ def _capture(args, output: Path):
     elif args.device.startswith("cuda"):
         torch.cuda.set_device(torch.device(args.device))
 
+    if args.preflight_only:
+        started = time.monotonic()
+        torch.npu.synchronize()
+        free_before, total = torch.npu.mem_get_info(args.device)
+        torch.npu.reset_peak_memory_stats(args.device)
     dtype = getattr(torch, args.dtype)
     loading = (
         loader_options(dtype, args.offload_dir, args.max_memory)
@@ -93,6 +108,7 @@ def _capture(args, output: Path):
         cache_path,
         dataset_hashes=dataset_hashes,
         calibration_only=args.calibration_only, resume=args.resume,
+        validation_only=args.validation_only, validation_prefix=validation_prefix, preflight=args.preflight_only,
         layers=layers,
         tokens=args.tokens,
         context=args.context,
@@ -106,7 +122,17 @@ def _capture(args, output: Path):
             for key, value in loading.items()
         },
     )
-    write_json(output / "manifest.json", cache["experiment_manifest"])
+    if args.preflight_only:
+        free_after, _ = torch.npu.mem_get_info(args.device)
+        cache.update(physical_npu=os.environ["ASCEND_RT_VISIBLE_DEVICES"], max_validation_seq_len=args.max_validation_seq_len,
+                     free_before_bytes=free_before, free_after_bytes=free_after, total_bytes=total,
+                     elapsed_seconds=time.monotonic()-started)
+        write_json(output / "preflight.json", cache)
+        return
+    metadata = dict(cache["experiment_manifest"])
+    if validation_prefix is not None:
+        metadata["validation_prefix"] = validation_prefix
+    write_json(output / "manifest.json", metadata)
     if args.calibration_only:
         from .calibration import write_report
         write_report(output, args.dataset_dir, cache)
@@ -115,6 +141,21 @@ def _capture(args, output: Path):
         f"cache={cache_path}",
         flush=True,
     )
+
+
+# Exact source map in the formal P0 Calibration-only cache.
+P0_CALIBRATION_SOURCES = {
+    "capture.py": "09fa35c27f885d6017814eba2f5206d39a40a35ebebeb0172ed4072935764154",
+    "calibration.py": "52c87164dfebbcc4d0d8a2d7438c441d70400fea51031c088b5d7367786a2c9d",
+    "storage.py": "87e407e87555d3a6c4187f023212c9c92884a785818a9ab4d2cdfec5c0d8a050",
+    "offload.py": "3536e9068e2761c78fe66b988f806cc52199571dc514c012439df12db0974e20",
+    "manifest.py": "1f2dfe704ed315e6cca82b648a8f428233abde56459ae13e74f66e3a6df89fb2",
+    "run.py": "7291f5e613ce58e75518a9aa3430f3854fd345875740ff776b28d72990ad61e9",
+    "qwen35.py": "9f8e8c25b426d87844152be9212ab6313f8f1b5ecd7ee4233fedb1d27cd43f80",
+    "mappings.py": "d718cae178257c029ec36efdce7c02baf63b54a6c613484997748657c8ecb3a5",
+    "shared_capture.py": "8f9e2be75d00675d3369208e3d6f31b1bbbc6c830e45287fa74a5fbe1a95ab80",
+    "shared_offload.py": "d74b202a263f83e893b6bb7345cf72b6a6e672b820ba15d8599395b07b7f4c98"
+}
 
 
 def load_capture(path):
@@ -133,9 +174,15 @@ def load_capture(path):
         "98dec2843c0850505445e03fe1fd36d646c3aecbf6faa23b786a0f02f331064e"
     )
     current = capture_source_hashes()
-    # The calibration writer was released with the pre-runner CLI.
-    previous = dict(current, **{"run.py": "7291f5e613ce58e75518a9aa3430f3854fd345875740ff776b28d72990ad61e9"})
-    if not legacy and sources not in (current, previous):
+    old_schema2 = cache["schema"] == 2 and sources in (
+        P0_CALIBRATION_SOURCES,
+        dict(P0_CALIBRATION_SOURCES, **{
+            "capture.py": "e3619805ce61b1dc96518bc5b3c07cf12cea94628e523a3dd03749d13347827d",
+            "run.py": "6cbe0b520478f5267fd19b13218e81cc29e202a864b9b17137e467ee9bac2664",
+        }),
+        dict(P0_CALIBRATION_SOURCES, **{"run.py": "939b572a1d5bd7e8dd5749aaf9b2cbad44318f66c31fa1c90bce289846ab3a38"}),
+    )
+    if not legacy and not old_schema2 and sources != current:
         raise ValueError("Qwen capture/mapping source changed; recapture before proceeding")
     return cache
 
@@ -150,7 +197,12 @@ def main():
     data = parser.add_mutually_exclusive_group()
     data.add_argument("--data")
     data.add_argument("--dataset-dir", type=Path, help="Use complete prepared splits and write layer shards")
-    parser.add_argument("--calibration-only", action="store_true")
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument("--calibration-only", action="store_true")
+    split.add_argument("--validation-only", action="store_true")
+    parser.add_argument("--max-validation-seq-len", type=int)
+    parser.add_argument("--preflight-only", action="store_true",
+                        help="Run the longest capped document with all capture hooks; write only memory results")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--layers", nargs="+", type=int)
     parser.add_argument("--tokens", type=int, default=2048)
@@ -181,6 +233,15 @@ def main():
     parser.add_argument("--cache-mib", type=float, default=64, help="Candidate activation payload budget")
     parser.add_argument("--cache-dir", type=Path, help="Parent directory for candidate spill files")
     args = parser.parse_args()
+    if args.max_validation_seq_len is not None and (not args.validation_only or args.max_validation_seq_len < 1):
+        parser.error("--max-validation-seq-len requires --validation-only and a positive cap")
+    if args.preflight_only and (args.max_validation_seq_len is None or not (args.device or "").startswith("npu")):
+        parser.error("--preflight-only requires a capped Validation capture on NPU")
+    if args.validation_only and (
+        args.stage != "capture" or not args.dataset_dir or args.device_map != "auto_offload"
+        or args.resume or args.layers or args.dtype != "bfloat16"
+    ):
+        parser.error("--validation-only requires a fresh full BF16 capture with --dataset-dir and auto_offload")
     if not math.isfinite(args.cache_mib) or args.cache_mib <= 0:
         parser.error("--cache-mib must be positive and finite")
 

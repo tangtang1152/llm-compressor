@@ -175,3 +175,117 @@ def test_layer_shards_keep_ragged_splits_and_verify_on_demand(tmp_path, monkeypa
     assert len(found["groups"]) == 2 and calls == [("MXFP8", False), ("MXFP8", True)] * 2
     with pytest.raises(ValueError, match="tensor hash"):
         cache["groups"]["model.language_model.layers.3.input_layernorm"]["validation"]
+
+
+def test_validation_cli_restrictions(tmp_path, monkeypatch):
+    import pytest
+    import sys
+    from .run import main
+
+    common = ["run", "capture", "--validation-only", "--output", str(tmp_path/"out")]
+    for extra in ([], ["--data", "data.json"], ["--dataset-dir", "d", "--layers", "3"],
+                  ["--dataset-dir", "d", "--resume"], ["--dataset-dir", "d", "--dtype", "float16"],
+                  ["--dataset-dir", "d", "--device-map", "auto"],
+                  ["--dataset-dir", "d", "--calibration-only"]):
+        monkeypatch.setattr(sys, "argv", common + extra)
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+    assert not (tmp_path/"out").exists()
+
+
+def test_validation_sequential_shards(tmp_path, monkeypatch):
+    import pytest
+    from transformers import Qwen3_5Config
+    from transformers import Qwen3_5ForConditionalGeneration as QwenModel
+    from experiments.qwen38_flexsmooth import offload, run
+    from .storage import tensor_hash
+
+    seen = []
+    original = offload.QwenSequentialRunner.run
+
+    def observe(self, batches, before):
+        assert len(batches) == 1 and len(self.subgraphs) == 65
+        seen.append(batches[0]["input_ids"].tolist()[0])
+        return original(self, batches, before)
+
+    monkeypatch.setattr(offload.QwenSequentialRunner, "run", observe)
+    config = Qwen3_5Config(
+        text_config=dict(hidden_size=32, intermediate_size=64, num_hidden_layers=64,
+                         num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+                         linear_num_key_heads=1, linear_num_value_heads=2,
+                         linear_key_head_dim=16, linear_value_head_dim=16, vocab_size=64,
+                         rope_parameters=dict(rope_type="default", rope_theta=10000,
+                                              partial_rotary_factor=1.0, mrope_section=[3,3,2])),
+        vision_config=dict(depth=1, hidden_size=32, intermediate_size=64, num_heads=2,
+                           out_hidden_size=32, num_position_embeddings=16),
+        architectures=["Qwen3_5ForConditionalGeneration"],
+    )
+    config._attn_implementation = "eager"
+    model = QwenModel(config).bfloat16().eval()
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint/"config.json").write_text("{}")
+    (checkpoint/"model.safetensors").write_bytes(b"checkpoint")
+    records = [("first", "a", [3]), ("longer", "b", [4, 7, 8])]
+    path = tmp_path / "cache.json"
+    capture(model, [records], path, validation_only=True, sequential=True, model_path=checkpoint,
+            context=1, tokens=1, dataset_hashes={"validation": "hash"})
+    assert seen == [[3], [4, 7, 8]]
+    cache = run.load_capture(path)
+    assert cache["schema"] == 2 and set(cache["samples"]) == {"validation"}
+    assert [(s["sample_id"],s["length"],s["offset"]) for s in cache["samples"]["validation"]] == [
+        ("first",1,0), ("longer",3,1)]
+    for group in cache["groups"].values():
+        val = group["validation"]
+        assert val.shape == (4,32) and val.dtype == torch.bfloat16
+        assert set(group["hashes"]) == {"weight","validation"}
+        assert group["sample_sha256"]["validation"] == [tensor_hash(val[:1]), tensor_hash(val[1:])]
+    raw = json.loads(path.read_text())
+    raw["capture_source_sha256"] = dict(run.P0_CALIBRATION_SOURCES, **{"offload.py":"invalid"})
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="source changed"):
+        run.load_capture(path)
+
+
+def test_calibration_resume_preserves_verified_prefix(tmp_path):
+    from experiments.qwen38_flexsmooth.calibration import CalibrationWriter
+    from experiments.qwen38_flexsmooth.storage import tensor_hash
+
+    output = tmp_path / "cache.json"
+    samples = {"calibration": [
+        {"sample_id": "first", "length": 2, "offset": 0},
+        {"sample_id": "second", "length": 1, "offset": 2},
+    ]}
+    identity = {"version": 1}
+    mapping = SimpleNamespace(source="model.language_model.layers.3.input_layernorm")
+    first = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
+    second = first[:1] + 10
+    writer = CalibrationWriter(output, samples, identity, resume=False)
+    writer.weight(mapping, first, {})
+    writer.activation(mapping.source, "calibration", 0, first)
+    writer.commit(0, {}, 1, 65)
+    writer.activation(mapping.source, "calibration", 1, torch.zeros_like(second))
+
+    resumed = CalibrationWriter(output, samples, identity, resume=True)
+    resumed.weight(mapping, first, {})
+    assert [step["sample_id"] for step in resumed.history] == ["first"]
+    resumed.activation(mapping.source, "calibration", 1, second)
+    resumed.commit(1, {}, 1, 65)
+    group = resumed.finish({})["groups"][mapping.source]
+    assert group["hashes"]["calibration"] == tensor_hash(torch.cat((first, second)))
+    assert group["sample_sha256"]["calibration"] == [tensor_hash(first), tensor_hash(second)]
+
+
+def test_validation_cap_argument_scope(tmp_path, monkeypatch):
+    import pytest
+    import sys
+    from .run import main
+
+    for stage, extra in (("capture", []), ("capture", ["--calibration-only"]), ("evaluate", ["--validation-only"]),
+                         ("capture", ["--validation-only", "--max-validation-seq-len", "0"])):
+        monkeypatch.setattr(sys, "argv", ["run", stage, "--output", str(tmp_path/"out"), "--dataset-dir", "data",
+                                          "--max-validation-seq-len", "20480", *extra])
+        with pytest.raises(SystemExit) as error:
+            main()
+        assert error.value.code == 2
