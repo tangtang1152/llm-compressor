@@ -19,6 +19,7 @@ from experiments.flexsmooth_proxy.run import evaluate, write_json
 from .capture import capture, capture_source_hashes, split_records
 from .manifest import MANIFEST
 from .search import search, search_sources
+from .source_compat import compatible_sources
 from .storage import LayerShards, file_sha256, object_hash, prepared_splits
 
 
@@ -182,7 +183,7 @@ def load_capture(path):
         }),
         dict(P0_CALIBRATION_SOURCES, **{"run.py": "939b572a1d5bd7e8dd5749aaf9b2cbad44318f66c31fa1c90bce289846ab3a38"}),
     )
-    if not legacy and not old_schema2 and sources != current:
+    if not legacy and not old_schema2 and not compatible_sources(sources, current):
         raise ValueError("Qwen capture/mapping source changed; recapture before proceeding")
     return cache
 
@@ -314,7 +315,7 @@ def main():
             return
         if cache["schema"] == 2 and found.get("capture_index_sha256") != file_sha256(args.cache):
             raise ValueError("Search/capture index mismatch")
-        if "search_sources" in found and found["search_sources"] != search_sources():
+        if "search_sources" in found and not compatible_sources(found["search_sources"], search_sources()):
             raise ValueError("Qwen search implementation changed since search")
         if found.get("hashes") != {
             name: group["hashes"]

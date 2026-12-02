@@ -17,6 +17,7 @@ from experiments.flexsmooth_proxy.core import provenance
 from .runner_stages import GRID, arm_path, completed, publish, staged_search
 from .runner_view import mapping_view, selection
 from .search import QwenObjective, search_sources
+from .source_compat import compatible_sources
 from .storage import file_sha256, object_hash
 
 
@@ -79,7 +80,7 @@ def aggregate(root, manifest, final=False):
         result = dict(schema=1,runner_schema=2,kind=manifest["kind"],run_id=manifest["run_id"],
                       complete=final,groups=groups,hashes=manifest["view_hashes"],
                       search_config=manifest["math"], capture_index_sha256=manifest["math"]["capture_sha256"],
-                      capture_source_sha256=manifest["capture_sources"], search_sources=sources(),
+                      capture_source_sha256=manifest["capture_sources"], search_sources=manifest["math"]["sources"],
                       experiment_manifest=manifest["experiment_manifest"],
                       provenance=manifest["math"]["provenance"])
         for stem in (["search.partial","search"] if final else ["search.partial"]):
@@ -179,9 +180,13 @@ def coordinate(args,cache):
                      torch_npu=version("torch-npu") if npus else None,ct=version("compressed-tensors"),
                      models=sorted({torch.npu.get_device_name(int(d[4:])) if d!="cpu" else "cpu" for d in devices}))
         schedule = dict(devices=devices,threads_per_worker=args.threads_per_worker,cache_dir=args.cache_dir)
-        identity = object_hash(math)
         if args.resume:
             manifest = read(root/"run_manifest.json")
+            recorded = manifest["math"]["sources"]
+            if not compatible_sources(recorded, math["sources"]):
+                raise ValueError("Incompatible search sources")
+            math["sources"] = recorded
+            identity = object_hash(math)
             if (manifest["run_id"] != identity or object_hash(manifest["math"])!=identity or
                 read(root/"selection_manifest.json")!=view):
                 raise ValueError("Incompatible source, selection, numerical config or provenance")
@@ -194,7 +199,7 @@ def coordinate(args,cache):
                     raise ValueError(f"Corrupt staged mapping {name}")
             manifest.setdefault("resume_history",[]).append(dict(stack=stack,schedule=schedule))
         else:
-            manifest = dict(schema_version=2,run_id=identity,math=math,stack=stack,git=git_state(),
+            manifest = dict(schema_version=2,run_id=object_hash(math),math=math,stack=stack,git=git_state(),
                             mappings=view["mappings"],kind=cache["kind"],experiment_manifest=cache["experiment_manifest"],
                             capture_sources=cache["capture_source_sha256"],view_hashes={},view_files={})
             publish(root/"selection_manifest.json",view)
@@ -247,7 +252,8 @@ def evaluate_run(cache, found, args):
     if "validation" not in view["splits"]:
         raise ValueError("Validation activations are missing from this capture")
     if (not found["complete"] or found["run_id"] != object_hash(manifest["math"])
-        or found["search_sources"] != sources() or found["hashes"] != manifest["view_hashes"]
+        or found["search_sources"] != manifest["math"]["sources"]
+        or not compatible_sources(found["search_sources"], sources()) or found["hashes"] != manifest["view_hashes"]
         or found["capture_index_sha256"] != file_sha256(args.cache)
         or found["capture_source_sha256"] != cache["capture_source_sha256"]
         or found["search_config"]["selection_sha256"] != object_hash({k:v for k,v in view.items() if k!="selection_sha256"})

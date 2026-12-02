@@ -76,7 +76,11 @@ def test_exact_selection():
     assert a["indices"]==[((2*k+1)*129695)//4096 for k in range(2048)]
 
 
-def test_cpu_coordinator_resume_and_evaluate(tmp_path):
+@pytest.mark.parametrize("legacy_sources", [False, True])
+def test_cpu_coordinator_resume_and_evaluate(tmp_path, monkeypatch, legacy_sources):
+    from . import parallel_search
+    from .source_compat import compatible_sources
+
     model="model.language_model.layers"
     groups={}
     from .storage import tensor_hash
@@ -96,8 +100,24 @@ def test_cpu_coordinator_resume_and_evaluate(tmp_path):
                          search_tokens=4,calibration_only=False,threads_per_worker=2,resume=False,
                          proxies=["MXFP8","MXFP4"],batch=4,rows=16,activation_cache=True,cache_mib=64,
                          cache_dir=None,layers=None,accept_runtime_change=False,loss_reduction=None)
-    coordinate(args,cache)
+    current = parallel_search.sources()
+    recorded = dict(current)
+    if legacy_sources:
+        recorded.update({
+            "search.py": "256b11cdb6d4ee289d0907a22e960503348c82fbdc4fa8338fec3898c0c080dc",
+            "run.py": "9b2429767017872d935498502a9dbc44ecb9a3b39903f77024a38af0e52af630",
+            "parallel_search.py": "9a17e05721dca52635bb684c6f46a3a3229c659a51f06a39b2c088590f4ca853",
+        })
+        assert compatible_sources(recorded, current)
+        for filename in current:
+            assert not compatible_sources(dict(recorded, **{filename: "unknown"}), current)
+            assert not compatible_sources(recorded, dict(current, **{filename: "unknown"}))
+    with monkeypatch.context() as scoped:
+        scoped.setattr(parallel_search, "sources", lambda: recorded)
+        coordinate(args,cache)
     root=args.output
+    original_math = read(root/"run_manifest.json")["math"]
+    original_run = read(root/"run_manifest.json")["run_id"]
     assert read(root/"progress.json")==dict(completed=8,total=8,status="complete")
     for i in range(2):
         assert read(root/"workers"/f"worker-{i}.json")["threads"]==2
@@ -108,6 +128,9 @@ def test_cpu_coordinator_resume_and_evaluate(tmp_path):
     args.threads_per_worker=1
     coordinate(args,cache)
     assert all(p.stat().st_mtime_ns==t for p,t in files.items())
+    assert read(root/"run_manifest.json")["math"] == original_math
+    assert read(root/"search.json")["run_id"] == original_run
+    assert read(root/"search.json")["search_sources"] == recorded
     args.search=root/"search.pt"
     args.device="cpu"
     args.output=tmp_path/"evaluation"

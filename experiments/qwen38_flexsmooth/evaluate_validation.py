@@ -20,6 +20,7 @@ from .parallel_search import load_view, sources
 from .run import _output_dir, load_capture
 from .runner_view import select_rows, split_ids
 from .validation_prefix import prefix_view
+from .source_compat import compatible_sources
 from .storage import file_sha256, object_hash, prepared_splits, tensor_hash
 
 ARMS = {(p, o) for p in ("MXFP8", "MXFP4") for o in ("W-only", "W+A")}
@@ -61,13 +62,13 @@ def check_search(cal, cal_sha, found, run, selection):
     old, current = found["search_sources"], sources()
     require(old.keys() == current.keys(), "Search source key mismatch")
     drift = {k: {"search": old[k], "evaluation": current[k]} for k in old if old[k] != current[k]}
-    require(drift.keys() <= {"parallel_search.py", "run.py"}, "Unexpected search source drift")
+    require(drift.keys() <= {"parallel_search.py", "run.py"} or compatible_sources(old, current), "Unexpected search source drift")
     return drift
 
 
 def validation_selection(cal, val, dataset):
     require(val["schema"] == 2 and set(val["samples"]) == {"validation"}, "Expected validation-only capture")
-    require(val["capture_source_sha256"] == capture_source_hashes(), "Validation writer fingerprint mismatch")
+    require(compatible_sources(val["capture_source_sha256"], capture_source_hashes()), "Validation writer fingerprint mismatch")
     for key in ("experiment_manifest", "model_files", "model_sha256"):
         require(val[key] == cal[key], f"{key} mismatch")
     require(set(val["groups"]) == NAMES, "Incomplete validation mappings")

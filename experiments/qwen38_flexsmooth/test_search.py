@@ -59,6 +59,57 @@ def test_candidate_qdq_reuse(proxy, spill, tmp_path, monkeypatch):
     check_reuse(x, w, 5, proxy, tmp_path, monkeypatch, spill=spill)
 
 
+@pytest.mark.parametrize("proxy", ["MXFP4", "MXFP8"])
+def test_w_only_reuses_scaled_activation_batches(proxy, monkeypatch):
+    """W-only caches X/S once per token batch without adding Activation QDQ."""
+    generator = torch.Generator().manual_seed(37)
+    x = torch.randn(5, 32, generator=generator).bfloat16()
+    w = torch.randn(13, 32, generator=generator).bfloat16()
+    base = Objective(x, w, batch=2, rows=4)
+    objective = QwenObjective(x, w, batch=2, rows=4, cache_mib=64)
+    scale = torch.linspace(0.75, 1.25, 32).to(x.dtype)
+    reference = base.assess(scale, proxy, activation=False)
+    original_assess = benchmark_reuse.assess
+
+    def run(cache_on):
+        profile = benchmark_reuse.Sections("cpu")
+        optimized_flags = []
+
+        def profiled_assess(o, candidate_scale, candidate_proxy, activation, **kwargs):
+            optimized_flags.append(kwargs["optimized"])
+            return original_assess(
+                o, candidate_scale, candidate_proxy, activation,
+                profile=profile, **kwargs,
+            )
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(benchmark_reuse, "assess", profiled_assess)
+            objective.cache_on = cache_on
+            result = objective.assess(scale, proxy, activation=False)
+        return result, profile, optimized_flags
+
+    cached, cached_profile, cached_flags = run(True)
+    uncached, uncached_profile, uncached_flags = run(False)
+    assert cached == uncached == reference
+    assert cached_flags == [True]
+    assert uncached_flags == [False]
+
+    token_batches = math.ceil(len(x) / objective.batch)
+    weight_slabs = math.ceil(len(w) / objective.rows)
+    assert cached_profile.counts["activation_scale"] == token_batches
+    assert cached_profile.counts["activation_to_device"] == token_batches
+    assert uncached_profile.counts["activation_scale"] == token_batches * weight_slabs
+    assert uncached_profile.counts["activation_to_device"] == token_batches * weight_slabs
+
+    # W-only remains weight-only: reuse scaled X/S but never Activation-QDQ it.
+    assert cached_profile.counts["activation_qdq"] == 0
+    assert uncached_profile.counts["activation_qdq"] == 0
+    assert cached_profile.counts["weight_qdq"] == weight_slabs
+    assert uncached_profile.counts["weight_qdq"] == weight_slabs
+    assert cached_profile.counts["gemm"] == token_batches * weight_slabs
+    assert uncached_profile.counts["gemm"] == token_batches * weight_slabs
+
+
 @pytest.mark.skipif(not os.getenv("QWEN_P0_CACHE"), reason="requires saved P0 capture")
 def test_real_two_token_qkv(tmp_path, monkeypatch):
     cache = load_capture(Path(os.environ["QWEN_P0_CACHE"]))

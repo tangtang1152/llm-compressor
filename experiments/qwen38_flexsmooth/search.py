@@ -42,7 +42,8 @@ class QwenObjective(Objective):
         self.scratch = scratch
 
     def assess(self, scale, proxy=None, activation=False):
-        reuse = bool(self.cache_on and proxy and activation)
+        # W-only still needs the scaled activation X/S; `activation` only controls QDQ.
+        reuse = bool(self.cache_on and proxy)
         options = dict(optimized=reuse, cache_mib=self.cache_bytes / 1024**2,
                        device_reduce=getattr(self, "device_reduce", False))
         if reuse:
