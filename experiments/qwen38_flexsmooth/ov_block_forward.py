@@ -284,7 +284,7 @@ def evaluate_layer(
             for scope in scopes:
                 run = runs[f"{strategy}/{scope}/{scale_proxy}/{scale_objective}"]
                 fp32_variants[f"{strategy}/{scope}"] = _build_transformed_weights(
-                    attention_fp32, mapping, run["output_scale"], run["value_scale"],
+                    fp32_attention, mapping, run["output_scale"], run["value_scale"],
                     device, dtype=torch.float32,
                 )
 
