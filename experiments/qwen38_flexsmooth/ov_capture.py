@@ -80,7 +80,7 @@ def _selected_local_positions(samples, selected_indices):
         yield sample, [index - start for index in selected_indices[left:right]]
 
 
-def _capture_layer(cache, mapping_name, samples, selected_indices, device):
+def _capture_layer(cache, mapping_name, samples, selected_indices, device, source_files):
     attention, language = load_attention(cache["model_path"], mapping_name, device)
     group = cache["groups"][mapping_name]
     full = group["calibration"]
@@ -95,44 +95,73 @@ def _capture_layer(cache, mapping_name, samples, selected_indices, device):
         if attention.v_proj.bias is None
         else attention.v_proj.bias.detach().cpu().contiguous().clone()
     )
-    chunks = []
+    o_chunks, v_input_chunks = [], []
     for sample, local_positions in _selected_local_positions(samples, selected_indices):
         if not local_positions:
             continue
         x = full.narrow(0, sample["offset"], sample["length"])
-        captured = _capture_o_input(attention, language, x, device)
+        # P0's input_layernorm -> Q/K/V capture is the exact tensor entering
+        # v_proj. Keep the same selected rows so V-side QDQ can be assessed.
         index = torch.tensor(local_positions, dtype=torch.long)
-        chunks.append(captured.index_select(0, index).contiguous())
+        v_input_chunks.append(x.index_select(0, index).contiguous())
+        captured = _capture_o_input(attention, language, x, device)
+        o_chunks.append(captured.index_select(0, index).contiguous())
         del x, captured
-    if not chunks:
+    if not o_chunks:
         raise ValueError(f"{mapping_name}: no selected Calibration rows")
-    calibration = torch.cat(chunks, dim=0).contiguous()
+    calibration = torch.cat(o_chunks, dim=0).contiguous()
+    v_input = torch.cat(v_input_chunks, dim=0).contiguous()
     expected_rows = len(selected_indices)
     if calibration.shape != (expected_rows, mapping.query_width):
         raise ValueError(
             f"{mapping_name}: captured O input {tuple(calibration.shape)} != "
             f"({expected_rows}, {mapping.query_width})"
         )
-    if calibration.dtype != o_weight.dtype:
-        raise ValueError("Captured O activation and O weight dtypes differ")
-    if not torch.isfinite(calibration).all():
-        raise ValueError("Nonfinite O-projection activation")
+    if calibration.dtype != o_weight.dtype or v_input.dtype != v_weight.dtype:
+        raise ValueError("Captured O/V inputs and corresponding weights must share storage dtype")
+    if v_input.shape != (expected_rows, mapping.hidden_size):
+        raise ValueError(
+            f"{mapping_name}: captured V input {tuple(v_input.shape)} != "
+            f"({expected_rows}, {mapping.hidden_size})"
+        )
+    if not torch.isfinite(calibration).all() or not torch.isfinite(v_input).all():
+        raise ValueError("Nonfinite O/V projection activation")
 
     payload = dict(
-        schema=1,
+        schema=2,
+        source_files=source_files,
         mapping=mapping.metadata(),
         calibration=calibration,
+        v_input=v_input,
         o_weight=o_weight,
         v_weight=v_weight,
         v_bias=v_bias,
         hashes=dict(
             calibration=tensor_hash(calibration),
+            v_input=tensor_hash(v_input),
             o_weight=tensor_hash(o_weight),
             v_weight=tensor_hash(v_weight),
             v_bias=None if v_bias is None else tensor_hash(v_bias),
         ),
     )
     return payload
+
+
+def _source_files():
+    return {
+        **{
+            name + ".py": file_sha256(Path(__file__).with_name(name + ".py"))
+            for name in (
+                "ov_capture", "ov_mapping", "block_mapping",
+                "block_forward_core", "runner_view", "storage", "run",
+            )
+        },
+        "qwen35.py": file_sha256(
+            Path(__file__).parents[2]
+            / "src" / "llmcompressor" / "modifiers" / "transform"
+            / "flex_smooth" / "qwen35.py"
+        ),
+    }
 
 
 def capture_ov(
@@ -171,6 +200,7 @@ def capture_ov(
             raise RuntimeError("torch_npu is unavailable")
         torch.npu.set_device(torch.device(device))
 
+    source_files = _source_files()
     output.mkdir(parents=True, exist_ok=True)
     manifest_path = output / "ov_capture.json"
     if manifest_path.exists() and not resume:
@@ -180,11 +210,16 @@ def capture_ov(
     if resume and manifest_path.exists():
         previous = json.loads(manifest_path.read_text())
         if (
-            previous.get("p0_cache_sha256") != file_sha256(p0_cache_path)
+            previous.get("schema") != 2
+            or previous.get("p0_cache_sha256") != file_sha256(p0_cache_path)
             or previous.get("selection", {}).get("ids_sha256") != selection["ids_sha256"]
             or previous.get("model_sha256") != cache.get("model_sha256")
+            or previous.get("source_files") != source_files
         ):
-            raise ValueError("Existing OV capture belongs to another P0 cache/model/selection")
+            raise ValueError(
+                "Existing OV capture is incompatible with schema 2 (V-input cache); "
+                "use a new output directory"
+            )
 
     layer_records = {}
     for layer in chosen:
@@ -198,7 +233,11 @@ def capture_ov(
                 raise FileExistsError(target)
             payload = torch.load(target, map_location="cpu", weights_only=True)
             hashes = payload.get("hashes", {})
-            for key in ("calibration", "o_weight", "v_weight"):
+            if payload.get("schema") != 2 or payload.get("source_files") != source_files:
+                raise ValueError(
+                    f"Old/incompatible OV layer cache; use a new output directory: {target}"
+                )
+            for key in ("calibration", "v_input", "o_weight", "v_weight"):
                 if tensor_hash(payload[key]) != hashes.get(key):
                     raise ValueError(f"Corrupt existing OV layer cache ({key}): {target}")
             if (
@@ -206,12 +245,16 @@ def capture_ov(
                 and tensor_hash(payload["v_bias"]) != hashes.get("v_bias")
             ):
                 raise ValueError(f"Corrupt existing OV layer cache (v_bias): {target}")
-            if payload["mapping"]["layer"] != layer or payload["calibration"].shape != (
-                tokens, payload["mapping"]["query_width"]
+            if (
+                payload["mapping"]["layer"] != layer
+                or payload["calibration"].shape != (tokens, payload["mapping"]["query_width"])
+                or payload["v_input"].shape != (tokens, payload["mapping"]["hidden_size"])
             ):
                 raise ValueError(f"Incompatible existing OV layer cache: {target}")
         else:
-            payload = _capture_layer(cache, mapping_name, samples, selected_indices, device)
+            payload = _capture_layer(
+                cache, mapping_name, samples, selected_indices, device, source_files
+            )
             if payload["mapping"]["layer"] != layer:
                 raise ValueError("OV layer identity mismatch")
             if payload["calibration"].shape[0] != tokens:
@@ -229,7 +272,7 @@ def capture_ov(
         print(f"Captured OV layer {layer}: {tokens} selected rows", flush=True)
 
     manifest = dict(
-        schema=1,
+        schema=2,
         kind="qwen38-full-attention-ov",
         base_revision="3ba1b152546a745b0fc6af4b0aefbcba2402ef83",
         p0_cache=str(p0_cache_path.resolve()),
@@ -248,20 +291,7 @@ def capture_ov(
             ids_sha256=selection["ids_sha256"],
         ),
         layers=layer_records,
-        source_files={
-            **{
-                name + ".py": file_sha256(Path(__file__).with_name(name + ".py"))
-                for name in (
-                    "ov_capture", "ov_mapping", "block_mapping",
-                    "block_forward_core", "runner_view", "storage", "run",
-                )
-            },
-            "qwen35.py": file_sha256(
-                Path(__file__).parents[2]
-                / "src" / "llmcompressor" / "modifiers" / "transform"
-                / "flex_smooth" / "qwen35.py"
-            ),
-        },
+        source_files=source_files,
     )
     manifest["manifest_sha256"] = object_hash(manifest)
     _atomic_json(manifest_path, manifest)

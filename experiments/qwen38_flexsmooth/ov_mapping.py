@@ -1,8 +1,7 @@
 """Qwen3.8 Full-Attention V/O (OV) mapping with explicit GQA geometry.
 
-This is deliberately Qwen-experiment-local. It borrows the grouped scale
-calculation from GLM FlexSmooth, but resolves Qwen's packed-KV GQA layout
-rather than GLM's expanded MLA V layout.
+This is deliberately Qwen-experiment-local.  It implements the packed GQA
+layout used by Qwen3.5/Qwen3.8 and keeps all scale geometry explicit.
 """
 from __future__ import annotations
 
@@ -16,7 +15,6 @@ from llmcompressor.modifiers.transform.flex_smooth.qwen35 import (
     QWEN35_LAYER_ROOT,
     qwen35_full_attention_layers,
 )
-from llmcompressor.modifiers.transform.flex_smooth.search import ov_scales
 
 
 @dataclass(frozen=True)
@@ -146,6 +144,31 @@ def qwen35_full_attention_ov_mappings(
     return tuple(result)
 
 
+def _scale_from_maxima(
+    activation_max: torch.Tensor,
+    weight_max: torch.Tensor,
+    alpha: float,
+    beta: float,
+    *,
+    clamp: bool = True,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Compute scale powers/division in FP32, then round once to storage dtype.
+
+    ``clamp=True`` matches the GLM ``smooth_scale`` applied-scale policy.
+    Strategy A's raw candidate intentionally keeps the historical unclamped
+    ``amax**alpha * wmax**(-beta)`` search semantics.
+    """
+    a = activation_max.float()
+    w = weight_max.float()
+    if clamp:
+        w = w.clamp_min(1e-5)
+        scale = (a.pow(alpha) / w.pow(beta)).clamp_min(1e-5)
+    else:
+        scale = a.pow(alpha) * w.pow(-beta)
+    return scale.to(dtype=output_dtype or activation_max.dtype)
+
+
 def grouped_ov_scale(
     activation_max: torch.Tensor,
     weight_max: torch.Tensor,
@@ -153,21 +176,33 @@ def grouped_ov_scale(
     beta: float,
     mapping: QwenOVMapping,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return (O-input scale, V-output scale), with Qwen's contiguous GQA repeat."""
+    """Return (O-input scale, V-output scale) using FP32 grouped statistics.
+
+    The maxima are reduced across the Query Heads sharing each KV Head before
+    the alpha/beta formula.  The final scale is rounded once to the capture
+    storage dtype, then repeated in Qwen's contiguous GQA order.
+    """
     if activation_max.ndim != 1 or weight_max.shape != activation_max.shape:
         raise ValueError("OV activation/weight maxima must be matching vectors")
     if activation_max.numel() != mapping.query_width:
         raise ValueError(
             f"OV statistics width {activation_max.numel()} != {mapping.query_width}"
         )
-    output_scale, value_scale = ov_scales(
-        activation_max,
-        weight_max,
-        alpha,
-        beta,
-        mapping.query_heads,
-        mapping.kv_heads,
+    a = activation_max.float().reshape(
+        mapping.kv_heads, mapping.repeat_factor, mapping.head_dim
+    ).amax(dim=1)
+    w = weight_max.float().reshape(
+        mapping.kv_heads, mapping.repeat_factor, mapping.head_dim
+    ).amax(dim=1)
+    value_scale = _scale_from_maxima(
+        a, w, alpha, beta, output_dtype=activation_max.dtype
     )
+    output_scale = value_scale.reshape(
+        mapping.kv_heads, 1, mapping.head_dim
+    ).expand(
+        mapping.kv_heads, mapping.repeat_factor, mapping.head_dim
+    ).reshape(-1).contiguous()
+    value_scale = value_scale.reshape(-1).contiguous()
     validate_scale_pair(output_scale, value_scale, mapping)
     return output_scale, value_scale
 
@@ -186,7 +221,9 @@ def validate_scale_pair(
             raise ValueError(f"{name} OV scale must be finite and positive")
     expected = value_scale.reshape(
         mapping.kv_heads, 1, mapping.head_dim
-    ).expand(mapping.kv_heads, mapping.repeat_factor, mapping.head_dim).reshape(-1)
+    ).expand(
+        mapping.kv_heads, mapping.repeat_factor, mapping.head_dim
+    ).reshape(-1)
     if not torch.equal(output_scale, expected):
         raise ValueError("O scale is not the contiguous repeat of the shared V scale")
 
@@ -201,12 +238,42 @@ def candidate_ov_scale(
 ) -> torch.Tensor:
     """A = unconstrained per-Q-head candidate; B = GQA-constrained candidate."""
     if strategy == "A":
-        return activation_max.pow(alpha) * weight_max.pow(-beta)
+        if activation_max.shape != weight_max.shape or activation_max.ndim != 1:
+            raise ValueError("OV candidate maxima must be matching vectors")
+        if activation_max.numel() != mapping.query_width:
+            raise ValueError("OV candidate maxima do not match Query Head width")
+        return _scale_from_maxima(
+            activation_max, weight_max, alpha, beta, clamp=False
+        )
     if strategy == "B":
         return grouped_ov_scale(
             activation_max, weight_max, alpha, beta, mapping
         )[0]
     raise ValueError(f"Unknown OV search strategy: {strategy!r}")
+
+
+def candidate_ov_scales(
+    strategy: str,
+    activation_max: torch.Tensor,
+    weight_max: torch.Tensor,
+    alpha: float,
+    beta: float,
+    mapping: QwenOVMapping,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the candidate O scale and its feasible shared V scale.
+
+    Strategy A intentionally evaluates the unconstrained O scale, while the V
+    side can only use a feasible shared scale.  Strategy B uses the grouped
+    scale for both sides.  The final applied scales for both strategies are
+    always generated by ``grouped_ov_scale``.
+    """
+    output_scale = candidate_ov_scale(
+        strategy, activation_max, weight_max, alpha, beta, mapping
+    )
+    _, value_scale = grouped_ov_scale(
+        activation_max, weight_max, alpha, beta, mapping
+    )
+    return output_scale, value_scale
 
 
 def transform_ov_weights(
@@ -217,12 +284,16 @@ def transform_ov_weights(
     value_scale: torch.Tensor,
     mapping: QwenOVMapping,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    """Apply the exact diagonal V/O compensation, preserving storage dtypes.
+    """Apply diagonal V/O compensation with FP32 intermediates.
 
     PyTorch Linear weights are [out_features, in_features]:
       Wv' = diag(1 / value_scale) @ Wv
       Wo' = Wo @ diag(output_scale)
       bv' = bv / value_scale
+
+    FP16/BF16 parameters are promoted to FP32 for the arithmetic and rounded
+    exactly once when stored back in their original dtype. FP64 inputs remain
+    FP64 so the algebraic equivalence tests can be strict.
     """
     validate_scale_pair(output_scale, value_scale, mapping)
     if tuple(value_weight.shape) != (mapping.value_width, mapping.hidden_size):
@@ -231,16 +302,23 @@ def transform_ov_weights(
         raise ValueError("O weight shape does not match OV mapping")
     if value_weight.dtype != output_weight.dtype:
         raise ValueError("V/O weight dtypes differ")
+    if value_bias is not None and tuple(value_bias.shape) != (mapping.value_width,):
+        raise ValueError("V bias shape does not match OV mapping")
 
-    sv = value_scale.to(device=value_weight.device, dtype=value_weight.dtype)
-    so = output_scale.to(device=output_weight.device, dtype=output_weight.dtype)
-    v_updated = value_weight * sv.reciprocal().reshape(-1, 1)
-    o_updated = output_weight * so.reshape(1, -1)
+    compute_dtype = torch.float64 if value_weight.dtype == torch.float64 else torch.float32
+    sv = value_scale.to(device=value_weight.device, dtype=compute_dtype)
+    so = output_scale.to(device=output_weight.device, dtype=compute_dtype)
+    v_updated = (
+        value_weight.to(compute_dtype) / sv.reshape(-1, 1)
+    ).to(value_weight.dtype)
+    o_updated = (
+        output_weight.to(compute_dtype) * so.reshape(1, -1)
+    ).to(output_weight.dtype)
     b_updated = None
     if value_bias is not None:
-        if tuple(value_bias.shape) != (mapping.value_width,):
-            raise ValueError("V bias shape does not match OV mapping")
-        b_updated = value_bias * sv.reciprocal()
+        b_updated = (
+            value_bias.to(compute_dtype) / sv
+        ).to(value_bias.dtype)
     for name, tensor in (("V", v_updated), ("O", o_updated), ("V bias", b_updated)):
         if tensor is not None and not torch.isfinite(tensor).all():
             raise ValueError(f"Nonfinite transformed {name} parameter")
