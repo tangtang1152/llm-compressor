@@ -1,0 +1,576 @@
+"""Sequential BF16 capture for Qwen3.8 MLP C/D mappings.
+
+Calibration stores only the 2048 selected C and D activation rows used by
+Search. Validation stores the pre-RMSNorm MLP inputs for the accepted per-document
+prefix view. This lets Block Forward replay native Qwen RMSNorm + MLP without
+storing the much larger post-gating D activation for Validation.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import time
+from pathlib import Path
+
+import torch
+
+from .mlp_mapping import qwen38_mlp_mappings
+from .mlp_storage import (
+    atomic_json,
+    atomic_torch_save,
+    checkpoint_hashes,
+    file_sha256,
+    object_hash,
+    read_json,
+    selected_local_positions,
+    systematic_selection,
+    tensor_hash,
+)
+
+
+def _source_hashes() -> dict[str, str]:
+    from . import mlp_capture, mlp_mapping, mlp_storage, offload, storage, validation_prefix
+    from experiments.flexsmooth_proxy import capture as proxy_capture, offload as proxy_offload
+    from llmcompressor.modifiers.transform.flex_smooth import qwen35 as qwen35_mapping
+    from llmcompressor.modifiers.transform.flex_smooth import mappings as flex_mappings
+    paths = {
+        "mlp_capture.py": Path(mlp_capture.__file__),
+        "mlp_mapping.py": Path(mlp_mapping.__file__),
+        "mlp_storage.py": Path(mlp_storage.__file__),
+        "offload.py": Path(offload.__file__),
+        "storage.py": Path(storage.__file__),
+        "validation_prefix.py": Path(validation_prefix.__file__),
+        "proxy_capture.py": Path(proxy_capture.__file__),
+        "proxy_offload.py": Path(proxy_offload.__file__),
+        "qwen35_mapping.py": Path(qwen35_mapping.__file__),
+        "flex_mappings.py": Path(flex_mappings.__file__),
+    }
+    return {name: file_sha256(path) for name, path in paths.items()}
+
+
+def _records_for_split(dataset_dir: Path, split: str, include_masks: bool):
+    from .storage import prepared_splits
+    records, hashes = prepared_splits(dataset_dir, (split,), include_masks=include_masks)
+    return records[0], hashes[split]
+
+
+def _ordered_calibration_records(dataset_dir: Path, p0_cache: dict):
+    records, dataset_sha = _records_for_split(dataset_dir, "calibration", include_masks=True)
+    if p0_cache.get("dataset_hashes", {}).get("calibration") != dataset_sha:
+        raise ValueError("Calibration dataset hash differs from the P0 capture")
+    by_id = {record[0]: record for record in records}
+    ordered = []
+    expected = p0_cache.get("samples", {}).get("calibration", [])
+    if not expected:
+        raise ValueError("P0 Calibration cache has no sample manifest")
+    for sample in expected:
+        record = by_id.get(sample["sample_id"])
+        if record is None:
+            raise ValueError(f"Missing Calibration sample {sample['sample_id']}")
+        sample_id, token_sha, ids, mask = record
+        if token_sha != sample["token_sha256"] or len(ids) != sample["length"]:
+            raise ValueError(f"Calibration token identity mismatch: {sample_id}")
+        ordered.append((sample_id, token_sha, ids, mask))
+    return ordered, dataset_sha
+
+
+def _validation_records(dataset_dir: Path, p0_cache: dict, requested_cap: int | None):
+    from .storage import prepared_splits
+    from .validation_prefix import prefix_view
+
+    records, dataset_sha = _records_for_split(dataset_dir, "validation", include_masks=False)
+    expected_dataset_sha = p0_cache.get("dataset_hashes", {}).get("validation")
+    if expected_dataset_sha != dataset_sha:
+        raise ValueError("Validation dataset hash differs from the P0 capture")
+
+    previous_prefix = p0_cache.get("validation_prefix")
+    if requested_cap is not None:
+        cap = requested_cap
+    elif previous_prefix:
+        cap = int(previous_prefix["max_validation_seq_len"])
+    else:
+        cap = 8192
+    if cap < 1:
+        raise ValueError("Validation cap must be positive")
+
+    # First verify that the source dataset is the same as the P0 Validation set.
+    p0_samples = p0_cache.get("samples", {}).get("validation", [])
+    if not p0_samples:
+        raise ValueError("P0 Validation cache has no sample manifest")
+    by_id = {record[0]: record for record in records}
+    prefix_samples = {row["sample_id"]: row for row in previous_prefix["samples"]} if previous_prefix else {}
+    if [row["sample_id"] for row in p0_samples] != [record[0] for record in records]:
+        raise ValueError("Validation sample IDs/order differ from the P0 capture")
+    for sample in p0_samples:
+        record = by_id.get(sample["sample_id"])
+        if record is None:
+            raise ValueError(f"Missing Validation sample {sample['sample_id']}")
+        if previous_prefix:
+            prefix = prefix_samples[sample["sample_id"]]
+            if (sample["token_sha256"], sample["length"]) != (
+                prefix["retained_token_sha256"], prefix["retained_length"]
+            ):
+                raise ValueError(f"Validation retained token identity mismatch: {sample['sample_id']}")
+            original_sha = prefix["original_token_sha256"]
+            original_len = prefix["original_length"]
+        else:
+            original_sha = sample["token_sha256"]
+            original_len = sample["length"]
+        if record[1] != original_sha or len(record[2]) != original_len:
+            raise ValueError(f"Validation source token identity mismatch: {sample['sample_id']}")
+
+    retained, prefix_manifest = prefix_view(records, dataset_sha, cap)
+    if previous_prefix and cap == int(previous_prefix["max_validation_seq_len"]):
+        if previous_prefix != prefix_manifest:
+            raise ValueError("Validation prefix manifest differs from P0's accepted prefix")
+    ordered = [(sample_id, token_sha, ids, [1] * len(ids)) for sample_id, token_sha, ids in retained]
+    samples, offset = [], 0
+    for sample_id, token_sha, ids, _ in ordered:
+        samples.append(dict(sample_id=sample_id, token_sha256=token_sha, offset=offset, length=len(ids)))
+        offset += len(ids)
+    return ordered, samples, dataset_sha, prefix_manifest, cap
+
+
+def _sample_file(root: Path, split: str, layer: int, sample_index: int) -> Path:
+    return root / "samples" / split / f"layer-{layer:02d}" / f"sample-{sample_index:03d}.pt"
+
+
+def _sample_packet_valid(path: Path, split: str, layer: int, sample_index: int, sample_id: str, source_hash: str) -> bool:
+    if not path.is_file():
+        return False
+    packet = torch.load(path, map_location="cpu", weights_only=True)
+    if (
+        packet.get("schema") != 1
+        or packet.get("split") != split
+        or packet.get("layer") != layer
+        or packet.get("sample_index") != sample_index
+        or packet.get("sample_id") != sample_id
+        or packet.get("source_hash") != source_hash
+    ):
+        raise ValueError(f"Incompatible MLP sample checkpoint: {path}")
+    required = {"c", "d"} if split == "calibration" else {"pre_norm"}
+    if not required.issubset(packet):
+        raise ValueError(f"Incomplete MLP sample packet: {path}")
+    for key, expected in packet.get("hashes", {}).items():
+        if key not in packet or tensor_hash(packet[key]) != expected:
+            raise ValueError(f"Corrupt MLP sample tensor {key}: {path}")
+    return True
+
+
+def _weight_hashes(model, mapping) -> dict:
+    from compressed_tensors.offload import align_module_device
+
+    norm = model.get_submodule(mapping.norm_path)
+    mlp = model.get_submodule(mapping.mlp_path)
+    with align_module_device(norm):
+        norm_weight = norm.weight.detach().cpu().contiguous().clone()
+    with align_module_device(mlp):
+        tensors = {
+            "gate_weight": mlp.gate_proj.weight.detach().cpu().contiguous().clone(),
+            "up_weight": mlp.up_proj.weight.detach().cpu().contiguous().clone(),
+            "down_weight": mlp.down_proj.weight.detach().cpu().contiguous().clone(),
+        }
+    if any(t.dtype != torch.bfloat16 for t in (norm_weight, *tensors.values())):
+        raise ValueError(f"{mapping.key}: Capture requires BF16 baseline weights")
+    return {
+        "norm_weight": tensor_hash(norm_weight),
+        **{name: tensor_hash(value) for name, value in tensors.items()},
+        "norm_shape": list(norm_weight.shape),
+        **{name + "_shape": list(value.shape) for name, value in tensors.items()},
+    }
+
+
+def _load_model(model_path: Path, device: str, device_map: str, offload_dir: Path | None, max_memory: str | None):
+    from transformers import AutoModelForImageTextToText
+    from llmcompressor.utils import load_context
+    from experiments.flexsmooth_proxy.offload import loader_options
+    import contextlib
+
+    dtype = torch.bfloat16
+    if device.startswith("npu"):
+        if not hasattr(torch, "npu"):
+            raise RuntimeError("torch_npu is unavailable")
+        torch.npu.set_device(torch.device(device))
+    if device_map == "auto_offload":
+        if offload_dir is None:
+            raise ValueError("auto_offload requires a fresh --offload-dir")
+        if isinstance(max_memory, str):
+            max_memory = json.loads(max_memory)
+        loading = loader_options(dtype, str(offload_dir), max_memory)
+        context = load_context(model_cls=AutoModelForImageTextToText)
+    elif device_map == "auto":
+        loading = dict(local_files_only=True, dtype=dtype, device_map="auto", attn_implementation="eager")
+        context = contextlib.nullcontext()
+    else:
+        raise ValueError("device_map must be auto_offload or auto")
+    with context:
+        model = AutoModelForImageTextToText.from_pretrained(model_path, **loading).eval()
+    return model
+
+
+@torch.no_grad()
+def capture_mlp(
+    p0_calibration_cache: Path,
+    p0_validation_cache: Path,
+    dataset_dir: Path,
+    output: Path,
+    *,
+    device: str = "npu:0",
+    device_map: str = "auto_offload",
+    offload_dir: Path | None = None,
+    max_memory: str | None = None,
+    tokens: int = 2048,
+    validation_cap: int | None = None,
+    layers: list[int] | None = None,
+    resume: bool = False,
+    keep_samples: bool = False,
+):
+    from .offload import QwenSequentialRunner
+
+    p0_calibration_cache = Path(p0_calibration_cache)
+    p0_validation_cache = Path(p0_validation_cache)
+    dataset_dir, output = Path(dataset_dir), Path(output)
+    cal_cache = read_json(p0_calibration_cache)
+    val_cache = read_json(p0_validation_cache)
+    for label, cache in (("Calibration", cal_cache), ("Validation", val_cache)):
+        if cache.get("schema") != 2 or cache.get("kind") != "real":
+            raise ValueError(f"{label}: expected the real P0 schema-2 capture")
+        if cache.get("experiment_manifest", {}).get("experiment") != "qwen38-flexsmooth":
+            raise ValueError(f"{label}: not a Qwen3.8 FlexSmooth capture")
+    if cal_cache.get("model_sha256") != val_cache.get("model_sha256"):
+        raise ValueError("P0 Calibration and Validation captures use different models")
+    if cal_cache.get("model_files") != val_cache.get("model_files"):
+        raise ValueError("P0 Calibration and Validation model files differ")
+    model_path = Path(cal_cache["model_path"])
+    if checkpoint_hashes(model_path) != cal_cache["model_files"]:
+        raise ValueError("BF16 model checkpoint changed since P0 Capture")
+
+    calibration_records, calibration_sha = _ordered_calibration_records(dataset_dir, cal_cache)
+    validation_records, validation_samples, validation_sha, validation_prefix, cap = _validation_records(
+        dataset_dir, val_cache, validation_cap
+    )
+    cal_samples = cal_cache["samples"]["calibration"]
+    selection = systematic_selection(cal_samples, tokens)
+    positions = selected_local_positions(cal_samples, selection["indices"])
+
+    model = _load_model(model_path, device, device_map, offload_dir, max_memory)
+    if model.training or any(getattr(model.config, key, None) for key in ("quarot_config", "flex_smooth_config", "quantization_config")):
+        raise ValueError("MLP Capture requires an eval, untransformed, unquantized BF16 baseline")
+    mappings = qwen38_mlp_mappings(model, layers)
+    selected_layers = [mapping.layer for mapping in mappings]
+    source_hashes = _source_hashes()
+    identity_data = {
+        "schema": 1,
+        "kind": "qwen38-mlp-cd-capture",
+        "model_path": str(model_path.resolve()),
+        "model_sha256": cal_cache["model_sha256"],
+        "model_files": cal_cache["model_files"],
+        "p0_calibration_sha256": file_sha256(p0_calibration_cache),
+        "p0_validation_sha256": file_sha256(p0_validation_cache),
+        "dataset_hashes": {"calibration": calibration_sha, "validation": validation_sha},
+        "selection": selection,
+        "validation_cap": cap,
+        "validation_prefix": validation_prefix,
+        "layers": [mapping.metadata() for mapping in mappings],
+        "source_hashes": source_hashes,
+        "dtype": "torch.bfloat16",
+        "device_map": device_map,
+    }
+    identity = object_hash(identity_data)
+    torch.set_num_threads(1)
+    output.mkdir(parents=True, exist_ok=True)
+    manifest_path = output / "mlp_capture.json"
+    progress_path = output / "progress.json"
+    if manifest_path.exists():
+        if not resume:
+            raise FileExistsError(manifest_path)
+        existing = read_json(manifest_path)
+        checksum = existing.pop("manifest_sha256", None)
+        if existing.get("identity") != identity or object_hash(existing) != checksum:
+            raise ValueError("Existing completed MLP Capture has incompatible identity or checksum")
+        for record in existing.get("layer_records", {}).values():
+            path = output / record["file"]
+            if not path.is_file() or file_sha256(path) != record["sha256"]:
+                raise ValueError(f"Completed MLP Capture layer shard is missing/corrupt: {path}")
+        existing["manifest_sha256"] = checksum
+        return existing
+    if not resume and any(output.iterdir()):
+        raise ValueError(f"New MLP Capture output must be empty: {output}")
+
+    if progress_path.exists():
+        if not resume:
+            raise FileExistsError(progress_path)
+        progress = read_json(progress_path)
+        if progress.get("identity") != identity:
+            raise ValueError("Existing MLP Capture progress has incompatible model/data/source/config")
+    else:
+        progress = {"identity": identity, "completed": {"calibration": {}, "validation": {}}}
+        atomic_json(progress_path, progress)
+
+    weight_hashes = {mapping.key: _weight_hashes(model, mapping) for mapping in mappings}
+    plan_by_layer = {mapping.layer: mapping for mapping in mappings}
+
+    def run_split(split: str, records, local_positions=None):
+        for sample_index, record in enumerate(records):
+            sample_id, token_sha, ids, attention_mask = record
+            completed = progress["completed"][split].get(str(sample_index))
+            if completed is not None:
+                file_map = completed.get("files", {})
+                valid = True
+                for mapping in mappings:
+                    path = _sample_file(output, split, mapping.layer, sample_index)
+                    expected_sha = file_map.get(str(mapping.layer))
+                    if not path.is_file() or file_sha256(path) != expected_sha:
+                        valid = False
+                        break
+                    if not _sample_packet_valid(path, split, mapping.layer, sample_index, sample_id, source_hashes["mlp_capture.py"]):
+                        valid = False
+                        break
+                if valid:
+                    continue
+                raise ValueError(f"Completed {split} sample {sample_index} has a missing/corrupt layer shard")
+
+            # A sample is the durable unit. Remove any uncommitted partial layer
+            # files before replaying it, then commit all layer shards before progress.
+            for mapping in mappings:
+                _sample_file(output, split, mapping.layer, sample_index).unlink(missing_ok=True)
+
+            batch = {
+                "input_ids": torch.tensor([ids], dtype=torch.long),
+                "attention_mask": torch.tensor([attention_mask], dtype=torch.long),
+            }
+            runner = QwenSequentialRunner(model, [batch], mappings, device)
+            current: dict[int, dict[str, torch.Tensor]] = {mapping.layer: {} for mapping in mappings}
+            calls: dict[tuple[int, str], int] = {}
+            local = None if local_positions is None else local_positions[sample_index]
+
+            def selected_rows(value: torch.Tensor) -> torch.Tensor:
+                if value.ndim != 3 or value.shape[0] != 1:
+                    raise ValueError("Expected unpadded [1, sequence, channels] MLP hook input")
+                flat = value.detach().reshape(-1, value.shape[-1])
+                if split == "calibration":
+                    index = torch.tensor(local, dtype=torch.long, device=flat.device)
+                    flat = flat.index_select(0, index)
+                return flat.cpu().contiguous()
+
+            handles = []
+            for mapping in mappings:
+                layer = mapping.layer
+                if split == "calibration":
+                    gate = model.get_submodule(mapping.gate_path)
+                    up = model.get_submodule(mapping.up_path)
+                    down = model.get_submodule(mapping.down_path)
+
+                    def gate_hook(module, args, kwargs, layer=layer):
+                        value = args[0] if args else kwargs.get("input")
+                        current[layer]["c"] = selected_rows(value)
+                        calls[(layer, "gate")] = calls.get((layer, "gate"), 0) + 1
+
+                    def up_hook(module, args, kwargs, layer=layer):
+                        value = args[0] if args else kwargs.get("input")
+                        observed = selected_rows(value)
+                        calls[(layer, "up")] = calls.get((layer, "up"), 0) + 1
+                        if "c" not in current[layer] or not torch.equal(current[layer]["c"], observed):
+                            raise ValueError(f"Layer {layer}: gate_proj/up_proj inputs are not identical")
+
+                    def down_hook(module, args, kwargs, layer=layer, mapping=mapping):
+                        value = args[0] if args else kwargs.get("input")
+                        d_value = selected_rows(value)
+                        calls[(layer, "down")] = calls.get((layer, "down"), 0) + 1
+                        c_value = current[layer].get("c")
+                        if c_value is None:
+                            raise ValueError(f"Layer {layer}: missing C activation before down_proj")
+                        if c_value.shape[0] != d_value.shape[0]:
+                            raise ValueError(f"Layer {layer}: C/D selected row counts differ")
+                        packet = {
+                            "schema": 1,
+                            "split": split,
+                            "layer": layer,
+                            "sample_index": sample_index,
+                            "sample_id": sample_id,
+                            "source_hash": source_hashes["mlp_capture.py"],
+                            "c": c_value,
+                            "d": d_value,
+                            "hashes": {"c": tensor_hash(c_value), "d": tensor_hash(d_value)},
+                        }
+                        atomic_torch_save(_sample_file(output, split, layer, sample_index), packet)
+                        current[layer].clear()
+
+                    handles.extend([
+                        gate.register_forward_pre_hook(gate_hook, with_kwargs=True),
+                        up.register_forward_pre_hook(up_hook, with_kwargs=True),
+                        down.register_forward_pre_hook(down_hook, with_kwargs=True),
+                    ])
+                else:
+                    norm = model.get_submodule(mapping.norm_path)
+
+                    def norm_pre_hook(module, args, kwargs, layer=layer):
+                        value = args[0] if args else kwargs.get("input")
+                        pre = selected_rows(value)
+                        calls[(layer, "pre_norm")] = calls.get((layer, "pre_norm"), 0) + 1
+                        packet = {
+                            "schema": 1,
+                            "split": split,
+                            "layer": layer,
+                            "sample_index": sample_index,
+                            "sample_id": sample_id,
+                            "source_hash": source_hashes["mlp_capture.py"],
+                            "pre_norm": pre,
+                            "hashes": {"pre_norm": tensor_hash(pre)},
+                        }
+                        atomic_torch_save(_sample_file(output, split, layer, sample_index), packet)
+
+                    handles.append(norm.register_forward_pre_hook(norm_pre_hook, with_kwargs=True))
+
+            started = time.perf_counter()
+            try:
+                runner.run([batch], lambda _: None)
+            finally:
+                for handle in handles:
+                    handle.remove()
+            for mapping in mappings:
+                expected_roles = ("gate", "up", "down") if split == "calibration" else ("pre_norm",)
+                for role in expected_roles:
+                    if calls.get((mapping.layer, role), 0) != 1:
+                        raise ValueError(
+                            f"Layer {mapping.layer}/{split}: expected one {role} hook, "
+                            f"got {calls.get((mapping.layer, role), 0)}"
+                        )
+                path = _sample_file(output, split, mapping.layer, sample_index)
+                if not path.is_file():
+                    raise ValueError(f"Missing committed sample shard: {path}")
+            files = {str(mapping.layer): file_sha256(_sample_file(output, split, mapping.layer, sample_index)) for mapping in mappings}
+            progress["completed"][split][str(sample_index)] = {
+                "sample_id": sample_id,
+                "length": len(ids),
+                "files": files,
+                "seconds": time.perf_counter() - started,
+            }
+            atomic_json(progress_path, progress)
+            print(
+                f"MLP {split} sample {sample_index + 1}/{len(records)} "
+                f"{sample_id} tokens={len(ids)} committed",
+                flush=True,
+            )
+
+    run_split("calibration", calibration_records, positions)
+    run_split("validation", validation_records)
+
+    # Aggregate one layer at a time. This keeps host memory bounded to one
+    # Validation layer (~1 GiB at the current sequence cap), not all 64 layers.
+    layer_records = {}
+    cal_samples = cal_cache["samples"]["calibration"]
+    for mapping in mappings:
+        c_chunks, d_chunks, val_chunks = [], [], []
+        val_sample_manifest = []
+        offset = 0
+        for sample_index, sample in enumerate(cal_samples):
+            packet = torch.load(_sample_file(output, "calibration", mapping.layer, sample_index), map_location="cpu", weights_only=True)
+            c_chunks.append(packet["c"])
+            d_chunks.append(packet["d"])
+        for sample_index, (sample_id, token_sha, ids, _) in enumerate(validation_records):
+            packet = torch.load(_sample_file(output, "validation", mapping.layer, sample_index), map_location="cpu", weights_only=True)
+            pre = packet["pre_norm"]
+            if pre.shape != (len(ids), mapping.hidden_size) or pre.dtype != torch.bfloat16:
+                raise ValueError(f"Layer {mapping.layer}: invalid Validation pre-Norm activation")
+            val_chunks.append(pre)
+            val_sample_manifest.append(dict(sample_id=sample_id, token_sha256=token_sha, offset=offset, length=len(ids)))
+            offset += len(ids)
+        cal_c = torch.cat(c_chunks, dim=0).contiguous()
+        cal_d = torch.cat(d_chunks, dim=0).contiguous()
+        val_pre = torch.cat(val_chunks, dim=0).contiguous()
+        if cal_c.dtype != torch.bfloat16 or cal_d.dtype != torch.bfloat16:
+            raise ValueError(f"Layer {mapping.layer}: Calibration C/D activations must be BF16")
+        if not torch.isfinite(cal_c).all() or not torch.isfinite(cal_d).all() or not torch.isfinite(val_pre).all():
+            raise ValueError(f"Layer {mapping.layer}: nonfinite captured MLP activations")
+        if cal_c.shape != (tokens, mapping.hidden_size):
+            raise ValueError(f"Layer {mapping.layer}: C rows {tuple(cal_c.shape)} != ({tokens}, {mapping.hidden_size})")
+        if cal_d.shape != (tokens, mapping.intermediate_size):
+            raise ValueError(f"Layer {mapping.layer}: D rows {tuple(cal_d.shape)} != ({tokens}, {mapping.intermediate_size})")
+        payload = {
+            "schema": 1,
+            "kind": "qwen38-mlp-cd-layer-capture",
+            "mapping": mapping.metadata(),
+            "weight_hashes": weight_hashes[mapping.key],
+            "calibration_c": cal_c,
+            "calibration_d": cal_d,
+            "validation_pre_norm": val_pre,
+            "calibration_samples": cal_samples,
+            "validation_samples": val_sample_manifest,
+            "hashes": {
+                "calibration_c": tensor_hash(cal_c),
+                "calibration_d": tensor_hash(cal_d),
+                "validation_pre_norm": tensor_hash(val_pre),
+            },
+        }
+        target = output / "layers" / f"layer-{mapping.layer:02d}.pt"
+        atomic_torch_save(target, payload)
+        layer_records[str(mapping.layer)] = {
+            "file": str(target.relative_to(output)),
+            "sha256": file_sha256(target),
+            "mapping": mapping.metadata(),
+            "weight_hashes": weight_hashes[mapping.key],
+            "hashes": payload["hashes"],
+            "calibration_rows": len(cal_c),
+            "validation_rows": len(val_pre),
+        }
+        del c_chunks, d_chunks, val_chunks, cal_c, cal_d, val_pre, payload
+        print(f"Aggregated MLP layer {mapping.layer}", flush=True)
+
+    manifest = dict(identity_data, identity=identity, layer_records=layer_records)
+    manifest["manifest_sha256"] = object_hash(manifest)
+    atomic_json(manifest_path, manifest)
+    if not keep_samples:
+        shutil.rmtree(output / "samples", ignore_errors=True)
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--p0-calibration-cache", type=Path, required=True)
+    parser.add_argument("--p0-validation-cache", type=Path, required=True)
+    parser.add_argument("--dataset-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--device", default="npu:0")
+    parser.add_argument("--device-map", choices=("auto_offload", "auto"), default="auto_offload")
+    parser.add_argument("--offload-dir", type=Path, help="Fresh dedicated directory; required for auto_offload")
+    parser.add_argument("--max-memory", help="Optional JSON object passed to the HF loader")
+    parser.add_argument("--tokens", type=int, default=2048)
+    parser.add_argument("--validation-cap", type=int)
+    parser.add_argument("--layers", type=int, nargs="+")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--keep-samples", action="store_true")
+    args = parser.parse_args()
+    if args.tokens < 1 or (args.validation_cap is not None and args.validation_cap < 1):
+        parser.error("tokens and validation-cap must be positive")
+    if args.device_map == "auto_offload" and args.offload_dir is None:
+        parser.error("--offload-dir is required with --device-map auto_offload")
+    if args.max_memory is not None:
+        try:
+            parsed = json.loads(args.max_memory)
+            if not isinstance(parsed, dict):
+                raise ValueError("expected a JSON object")
+            args.max_memory = parsed
+        except Exception as error:
+            parser.error(f"--max-memory must be a JSON object: {error}")
+    capture_mlp(
+        args.p0_calibration_cache,
+        args.p0_validation_cache,
+        args.dataset_dir,
+        args.output,
+        device=args.device,
+        device_map=args.device_map,
+        offload_dir=args.offload_dir,
+        max_memory=args.max_memory,
+        tokens=args.tokens,
+        validation_cap=args.validation_cap,
+        layers=args.layers,
+        resume=args.resume,
+        keep_samples=args.keep_samples,
+    )
+
+
+if __name__ == "__main__":
+    main()
