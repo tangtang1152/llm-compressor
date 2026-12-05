@@ -149,6 +149,7 @@ def evaluate_layer(
     cap: int,
     fp32_samples: int,
     qdq_fn,
+    sample_indices: list[int] | None = None,
 ):
     packet = _load_layer_capture(capture_dir, capture, layer)
     mlp, norm, norm_weight_cpu, base_weights_device, keys = _load_qwen_modules(
@@ -202,7 +203,16 @@ def evaluate_layer(
     counters = dict(weight_qdq=build_counts["weight_qdq"], activation_qdq=0)
     cache_parity = None
 
-    for sample_index, sample in enumerate(sample_manifest):
+    selected_indices = list(range(len(sample_manifest))) if sample_indices is None else [int(x) for x in sample_indices]
+    if (
+        not selected_indices
+        or len(selected_indices) != len(set(selected_indices))
+        or any(index < 0 or index >= len(sample_manifest) for index in selected_indices)
+    ):
+        raise ValueError(f"Layer {layer}: invalid Validation sample index selection")
+
+    for selected_ordinal, sample_index in enumerate(selected_indices):
+        sample = sample_manifest[sample_index]
         length = min(int(sample["length"]), cap)
         pre_norm = validation.narrow(0, int(sample["offset"]), length).to(device).contiguous()
         reference_norm = norm(pre_norm)
@@ -233,7 +243,7 @@ def evaluate_layer(
                     max_abs = (bf_ref.float() - reference.float()).abs().max().item()
                     raise ValueError(f"Layer {layer}: explicit MLP core differs from native Qwen MLP (max_abs={max_abs})")
                 bf16_equivalence[mode.key].update(bf_ref, bf_out)
-                if sample_index < fp32_samples:
+                if selected_ordinal < fp32_samples:
                     fp32_result = assert_fp32_equivalence(
                         mlp, norm, pre_norm.float(), base_weights_device,
                         norm.weight.detach(), c_scale, d_scale,
@@ -242,7 +252,7 @@ def evaluate_layer(
                     # Per-sample FP32 NRMSE/absolute error is retained separately.
                     doc_result.setdefault("fp32_equivalence", {})[mode.key] = fp32_result
 
-        if cache_parity is None and sample_index == 0:
+        if cache_parity is None and selected_ordinal == 0:
             # Independently rebuild one variant and compare with its cached weights.
             fresh_weights, fresh_norm = build_variant_weights(
                 base_weights_cpu, norm_weight_cpu, None, None, qdq_fn,
@@ -274,7 +284,7 @@ def evaluate_layer(
             "d_objective": mode.d_objective,
             **quantized_stats[mode.key].result(),
             "activation_qdq_per_document": 2,
-            "activation_qdq_total": 2 * len(sample_manifest),
+            "activation_qdq_total": 2 * len(documents),
             "weight_qdq_total": 3,
         })
     bf16_rows = [{"mode": key, **acc.result()} for key, acc in bf16_equivalence.items()]
@@ -321,7 +331,8 @@ def evaluate_layer(
         "capture_sha256": file_sha256(capture_dir / "mlp_capture.json"),
         "search_sha256": _SEARCH_SHA256,
         "validation_cap": cap,
-        "validation_samples": len(sample_manifest),
+        "validation_samples": len(documents),
+        "validation_sample_indices": selected_indices,
         "summary": summary,
         "documents": documents,
         "bf16_equivalence": bf16_rows,
