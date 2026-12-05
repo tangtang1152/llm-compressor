@@ -43,7 +43,7 @@ def test_validation_verifies_source_and_retained_tokens(tmp_path, monkeypatch):
     cache = {"dataset_hashes": {"validation": "dataset"}, "validation_prefix": prefix,
              "samples": {"validation": [sample]}}
     monkeypatch.setattr(mlp_capture, "_records_for_split", lambda *a, **kw: (records, "dataset"))
-    ordered, _, _, observed, cap = mlp_capture._validation_records(tmp_path, cache, None)
+    ordered, _, _, observed, cap = mlp_capture._validation_records(tmp_path, cache, 2)
     assert cap == 2 and ordered[0][2] == [3, 8] and observed == prefix
     sample["token_sha256"] = digest
     with pytest.raises(ValueError, match="retained token identity"):

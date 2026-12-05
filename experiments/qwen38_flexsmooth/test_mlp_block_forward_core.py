@@ -69,7 +69,9 @@ def test_quantized_forward_reuses_gate_up_input_qdq_and_quantizes_down_input():
 def test_metric_accumulator_pools_squared_error_and_tracks_max_abs():
     metric = MetricAccumulator()
     metric.update(torch.tensor([[1.0, 2.0]]), torch.tensor([[1.0, 1.0]]))
-    metric.update(torch.tensor([[2.0, 2.0]]), torch.tensor([[1.0, 2.0]]))
+    document = metric.update(torch.tensor([[2.0, 2.0]]), torch.tensor([[1.0, 2.0]]))
+    assert document["squared_error_sum"] == 1.0
+    assert document["reference_energy"] == 8.0
     result = metric.result()
     assert result["samples"] == 2
     assert result["elements"] == 4

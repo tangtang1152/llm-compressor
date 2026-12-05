@@ -217,7 +217,7 @@ def evaluate_layer(
         pre_norm = validation.narrow(0, int(sample["offset"]), length).to(device).contiguous()
         reference_norm = norm(pre_norm)
         reference = mlp.forward(reference_norm)
-        doc_result = {"sample_id": sample["sample_id"], "tokens": length, "results": {}}
+        doc_result = {"sample_id": sample["sample_id"], "task_type": sample.get("task_type", "unknown"), "source_split": sample.get("source_split", "validation"), "tokens": length, "results": {}}
 
         for mode in modes:
             qweights, qnorm = variants[mode.key]
@@ -384,11 +384,49 @@ def _write_report(output: Path, results: list[dict], capture: dict, search: dict
             "total_layers": len(values),
         })
     _write_csv(output / "mlp_summary.csv", summary_rows)
+
+    # Task-stratified diagnostics: the new Validation capture has equal token
+    # quotas per task, and these rows make task-specific regressions visible.
+    task_aggregate = {}
+    for result in results:
+        for document in result.get("documents", []):
+            if "validation_selection" not in capture:
+                continue
+            task_type = document["task_type"]
+            for mode, metric in document.get("results", {}).items():
+                item = task_aggregate.setdefault((task_type, mode), {
+                    "squared_error_sum": 0.0, "reference_energy": 0.0,
+                    "tokens_sum": 0, "documents": 0, "layers": set(),
+                })
+                item["squared_error_sum"] += float(metric["squared_error_sum"])
+                item["reference_energy"] += float(metric["reference_energy"])
+                item["tokens_sum"] += int(document["tokens"])
+                item["documents"] += 1
+                item["layers"].add(int(result["layer"]))
+    task_rows = []
+    for (task_type, mode), item in sorted(task_aggregate.items()):
+        nmse = item["squared_error_sum"] / (item["reference_energy"] + EPS)
+        task_rows.append({
+            "task_type": task_type, "mode": mode,
+            "layers": len(item["layers"]), "documents": item["documents"],
+            "tokens_per_layer": item["tokens_sum"] / max(1, len(item["layers"])),
+            "pooled_nrmse": math.sqrt(nmse), "pooled_nmse": nmse,
+            "squared_error_sum": item["squared_error_sum"],
+            "reference_energy": item["reference_energy"],
+        })
+    task_baseline = {row["task_type"]: row["pooled_nrmse"] for row in task_rows if row["mode"] == "NoSmooth"}
+    for row in task_rows:
+        baseline = task_baseline.get(row["task_type"])
+        row["delta_nrmse_vs_nosmooth"] = None if baseline is None else row["pooled_nrmse"] - baseline
+    _write_csv(output / "mlp_task_summary.csv", task_rows)
+
     lines = [
         "# Qwen3.8 MLP C/D MXFP4 Block Forward",
         "",
         f"Completed layers: {[r['layer'] for r in results]}",
-        f"Validation prefix cap: {capture['validation_cap']}",
+        f"Validation source max sequence length: {capture['validation_cap']}",
+        f"Validation selected rows: {capture.get('validation_selection', {}).get('budget', 'legacy full-prefix')}",
+        f"Validation sampling policy: {capture.get('validation_selection', {}).get('policy', 'legacy full-prefix')}",
         "",
         "Activation QDQ is applied for all modes, including Search W-only labels.",
         "C+D rows pair independently searched C and D objectives; cross-pairs are retained.",
@@ -401,6 +439,11 @@ def _write_report(output: Path, results: list[dict], capture: dict, search: dict
             f"|{row['mode']}|{row['layers']}|{row['pooled_nrmse']:.8g}|{row['mean_layer_nrmse']:.8g}|"
             f"{row['mean_delta_nrmse']:.8g}|{row['improved_layers']}/{row['total_layers']}|"
         )
+    lines.extend(["", "## Task-type breakdown", "", "|Task|Mode|Tokens/layer|Pooled NRMSE|Delta vs NoSmooth|", "|---|---|---:|---:|---:|"])
+    for row in task_rows:
+        delta = row["delta_nrmse_vs_nosmooth"]
+        delta_text = "n/a" if delta is None else f"{delta:.8g}"
+        lines.append(f"|{row['task_type']}|{row['mode']}|{row['tokens_per_layer']:.1f}|{row['pooled_nrmse']:.8g}|{delta_text}|")
     lines.extend(["", "## FP32 compensation equivalence", "", "|Layer|Mode|Samples|Max NRMSE|Tolerance|Pass|", "|---:|---|---:|---:|---:|---|"])
     for result in results:
         for row in result["fp32_equivalence"]:

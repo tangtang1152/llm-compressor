@@ -150,16 +150,21 @@ class MetricAccumulator:
             self.finite = False
             return dict(finite=False, nrmse=math.inf, nmse=math.inf, max_abs=math.inf)
         delta = r - y
-        self.error += delta.square().sum().item()
-        self.energy += r.square().sum().item()
+        squared_error = delta.square().sum().item()
+        reference_energy = r.square().sum().item()
+        nmse = squared_error / (reference_energy + EPS)
+        self.error += squared_error
+        self.energy += reference_energy
         self.max_abs = max(self.max_abs, delta.abs().max().item())
         denom = r.norm().item() * y.norm().item()
         cosine = (r.flatten() @ y.flatten()).item() / denom if denom else 1.0
         self.cosine_sum += cosine
         return dict(
             finite=True,
-            nrmse=math.sqrt(delta.square().sum().item() / (r.square().sum().item() + EPS)),
-            nmse=delta.square().sum().item() / (r.square().sum().item() + EPS),
+            squared_error_sum=squared_error,
+            reference_energy=reference_energy,
+            nrmse=math.sqrt(nmse),
+            nmse=nmse,
             max_abs=delta.abs().max().item(),
         )
 

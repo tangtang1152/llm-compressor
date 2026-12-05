@@ -24,14 +24,21 @@ from .mlp_storage import (
     file_sha256,
     object_hash,
     read_json,
-    selected_local_positions,
-    systematic_selection,
     tensor_hash,
+)
+from .mlp_sampling import (
+    load_task_categories,
+    task_balanced_selection,
+    write_task_map_template,
+)
+from .mlp_experiment_split import (
+    build_sample_rows,
+    validate_validation_repartition,
 )
 
 
 def _source_hashes() -> dict[str, str]:
-    from . import mlp_capture, mlp_mapping, mlp_storage, offload, storage, validation_prefix
+    from . import mlp_capture, mlp_mapping, mlp_storage, mlp_sampling, mlp_experiment_split, offload, storage, validation_prefix
     from experiments.flexsmooth_proxy import capture as proxy_capture, offload as proxy_offload
     from llmcompressor.modifiers.transform.flex_smooth import qwen35 as qwen35_mapping
     from llmcompressor.modifiers.transform.flex_smooth import mappings as flex_mappings
@@ -39,6 +46,8 @@ def _source_hashes() -> dict[str, str]:
         "mlp_capture.py": Path(mlp_capture.__file__),
         "mlp_mapping.py": Path(mlp_mapping.__file__),
         "mlp_storage.py": Path(mlp_storage.__file__),
+        "mlp_sampling.py": Path(mlp_sampling.__file__),
+        "mlp_experiment_split.py": Path(mlp_experiment_split.__file__),
         "offload.py": Path(offload.__file__),
         "storage.py": Path(storage.__file__),
         "validation_prefix.py": Path(validation_prefix.__file__),
@@ -86,12 +95,10 @@ def _validation_records(dataset_dir: Path, p0_cache: dict, requested_cap: int | 
         raise ValueError("Validation dataset hash differs from the P0 capture")
 
     previous_prefix = p0_cache.get("validation_prefix")
-    if requested_cap is not None:
-        cap = requested_cap
-    elif previous_prefix:
-        cap = int(previous_prefix["max_validation_seq_len"])
-    else:
-        cap = 8192
+    # The balanced sampler must be able to place selected positions across the
+    # entire source document. Default to the longest full document; an explicit
+    # cap is available only when the caller accepts prefix-only coverage.
+    cap = requested_cap if requested_cap is not None else max(len(record[2]) for record in records)
     if cap < 1:
         raise ValueError("Validation cap must be positive")
 
@@ -226,6 +233,9 @@ def capture_mlp(
     layers: list[int] | None = None,
     resume: bool = False,
     keep_samples: bool = False,
+    task_map: Path | None = None,
+    seed: int = 42,
+    experiment_split: Path | None = None,
 ):
     from .offload import QwenSequentialRunner
 
@@ -251,9 +261,55 @@ def capture_mlp(
     validation_records, validation_samples, validation_sha, validation_prefix, cap = _validation_records(
         dataset_dir, val_cache, validation_cap
     )
-    cal_samples = cal_cache["samples"]["calibration"]
-    selection = systematic_selection(cal_samples, tokens)
-    positions = selected_local_positions(cal_samples, selection["indices"])
+    original_calibration_records = list(calibration_records)
+    original_validation_records = list(validation_records)
+    try:
+        cal_categories, cal_task_map_sha = load_task_categories(dataset_dir, "calibration", task_map)
+        val_categories, val_task_map_sha = load_task_categories(dataset_dir, "validation", task_map)
+    except ValueError as error:
+        template = output.parent / f"{output.name}_task_map_template.json"
+        write_task_map_template(dataset_dir, template)
+        raise ValueError(f"{error}\nTask-map template written to: {template}") from error
+    if cal_task_map_sha != val_task_map_sha:
+        raise ValueError("Calibration/Validation task-map fingerprints differ")
+
+    calibration_source_split = {str(record[0]): "calibration" for record in original_calibration_records}
+    validation_source_split = {str(record[0]): "validation" for record in original_validation_records}
+    experiment_split_manifest = None
+    if experiment_split is not None:
+        experiment_split = Path(experiment_split)
+        experiment_split_manifest = read_json(experiment_split)
+        extra_ids, heldout_ids = validate_validation_repartition(
+            experiment_split_manifest,
+            original_validation_records,
+            dataset_dir,
+            val_categories,
+            validation_sha,
+            val_task_map_sha,
+        )
+        validation_by_id = {str(record[0]): record for record in original_validation_records}
+        extra_records = [validation_by_id[sample_id] for sample_id in extra_ids]
+        validation_records = [validation_by_id[sample_id] for sample_id in heldout_ids]
+        calibration_records = original_calibration_records + extra_records
+        for sample_id in extra_ids:
+            calibration_source_split[sample_id] = "validation"
+            cal_categories[sample_id] = val_categories[sample_id]
+    else:
+        calibration_records = original_calibration_records
+        validation_records = original_validation_records
+
+    calibration_source_samples = build_sample_rows(calibration_records, calibration_source_split)
+    validation_source_samples = build_sample_rows(validation_records, validation_source_split)
+    selection, cal_samples, positions = task_balanced_selection(
+        calibration_source_samples, cal_categories, total_budget=tokens, seed=seed, split="calibration"
+    )
+    validation_selection, validation_samples, validation_positions = task_balanced_selection(
+        validation_source_samples, val_categories, total_budget=tokens, seed=seed, split="validation"
+    )
+    cal_by_id = {str(record[0]): record for record in calibration_records}
+    val_by_id = {str(record[0]): record for record in validation_records}
+    calibration_records = [cal_by_id[sample["sample_id"]] for sample in cal_samples]
+    validation_records = [val_by_id[sample["sample_id"]] for sample in validation_samples]
 
     model = _load_model(model_path, device, device_map, offload_dir, max_memory)
     if model.training or any(getattr(model.config, key, None) for key in ("quarot_config", "flex_smooth_config", "quantization_config")):
@@ -271,6 +327,11 @@ def capture_mlp(
         "p0_validation_sha256": file_sha256(p0_validation_cache),
         "dataset_hashes": {"calibration": calibration_sha, "validation": validation_sha},
         "selection": selection,
+        "validation_selection": validation_selection,
+        "task_map_sha256": cal_task_map_sha,
+        "sampling_seed": int(seed),
+        "experiment_split_sha256": file_sha256(experiment_split) if experiment_split is not None else None,
+        "experiment_split": experiment_split_manifest,
         "validation_cap": cap,
         "validation_prefix": validation_prefix,
         "layers": [mapping.metadata() for mapping in mappings],
@@ -312,9 +373,15 @@ def capture_mlp(
     weight_hashes = {mapping.key: _weight_hashes(model, mapping) for mapping in mappings}
     plan_by_layer = {mapping.layer: mapping for mapping in mappings}
 
-    def run_split(split: str, records, local_positions=None):
-        for sample_index, record in enumerate(records):
+    def run_split(split: str, records, sample_manifest, local_positions):
+        if not (len(records) == len(sample_manifest) == len(local_positions)):
+            raise ValueError(f"{split}: selected records, sample manifest and positions differ in length")
+        for sample_index, (record, sample_info, local) in enumerate(zip(records, sample_manifest, local_positions)):
             sample_id, token_sha, ids, attention_mask = record
+            if sample_id != sample_info["sample_id"] or len(local) != int(sample_info["length"]) or not local:
+                raise ValueError(f"{split}: invalid selected-token identity/count for {sample_id}")
+            task_type = sample_info["task_type"]
+            source_split = sample_info.get("source_split", split)
             completed = progress["completed"][split].get(str(sample_index))
             if completed is not None:
                 file_map = completed.get("files", {})
@@ -344,15 +411,12 @@ def capture_mlp(
             runner = QwenSequentialRunner(model, [batch], mappings, device)
             current: dict[int, dict[str, torch.Tensor]] = {mapping.layer: {} for mapping in mappings}
             calls: dict[tuple[int, str], int] = {}
-            local = None if local_positions is None else local_positions[sample_index]
-
             def selected_rows(value: torch.Tensor) -> torch.Tensor:
-                if value.ndim != 3 or value.shape[0] != 1:
-                    raise ValueError("Expected unpadded [1, sequence, channels] MLP hook input")
+                if value.ndim != 3 or value.shape[0] != 1 or value.shape[1] != len(ids):
+                    raise ValueError("Expected full unpadded [1, source_sequence, channels] MLP hook input")
                 flat = value.detach().reshape(-1, value.shape[-1])
-                if split == "calibration":
-                    index = torch.tensor(local, dtype=torch.long, device=flat.device)
-                    flat = flat.index_select(0, index)
+                index = torch.tensor(local, dtype=torch.long, device=flat.device)
+                flat = flat.index_select(0, index)
                 return flat.cpu().contiguous()
 
             handles = []
@@ -390,6 +454,10 @@ def capture_mlp(
                             "layer": layer,
                             "sample_index": sample_index,
                             "sample_id": sample_id,
+                            "task_type": task_type,
+                            "source_split": source_split,
+                            "source_length": len(ids),
+                            "selected_positions": local,
                             "source_hash": source_hashes["mlp_capture.py"],
                             "c": c_value,
                             "d": d_value,
@@ -416,6 +484,10 @@ def capture_mlp(
                             "layer": layer,
                             "sample_index": sample_index,
                             "sample_id": sample_id,
+                            "task_type": task_type,
+                            "source_split": source_split,
+                            "source_length": len(ids),
+                            "selected_positions": local,
                             "source_hash": source_hashes["mlp_capture.py"],
                             "pre_norm": pre,
                             "hashes": {"pre_norm": tensor_hash(pre)},
@@ -444,24 +516,27 @@ def capture_mlp(
             files = {str(mapping.layer): file_sha256(_sample_file(output, split, mapping.layer, sample_index)) for mapping in mappings}
             progress["completed"][split][str(sample_index)] = {
                 "sample_id": sample_id,
-                "length": len(ids),
+                "task_type": task_type,
+                "source_split": source_split,
+                "source_length": len(ids),
+                "selected_rows": len(local),
+                "selected_positions": local,
                 "files": files,
                 "seconds": time.perf_counter() - started,
             }
             atomic_json(progress_path, progress)
             print(
                 f"MLP {split} sample {sample_index + 1}/{len(records)} "
-                f"{sample_id} tokens={len(ids)} committed",
+                f"{sample_id} selected={len(local)}/{len(ids)} tokens committed",
                 flush=True,
             )
 
-    run_split("calibration", calibration_records, positions)
-    run_split("validation", validation_records)
+    run_split("calibration", calibration_records, cal_samples, positions)
+    run_split("validation", validation_records, validation_samples, validation_positions)
 
     # Aggregate one layer at a time. This keeps host memory bounded to one
     # Validation layer (~1 GiB at the current sequence cap), not all 64 layers.
     layer_records = {}
-    cal_samples = cal_cache["samples"]["calibration"]
     for mapping in mappings:
         c_chunks, d_chunks, val_chunks = [], [], []
         val_sample_manifest = []
@@ -470,14 +545,20 @@ def capture_mlp(
             packet = torch.load(_sample_file(output, "calibration", mapping.layer, sample_index), map_location="cpu", weights_only=True)
             c_chunks.append(packet["c"])
             d_chunks.append(packet["d"])
-        for sample_index, (sample_id, token_sha, ids, _) in enumerate(validation_records):
+        for sample_index, sample in enumerate(validation_samples):
             packet = torch.load(_sample_file(output, "validation", mapping.layer, sample_index), map_location="cpu", weights_only=True)
             pre = packet["pre_norm"]
-            if pre.shape != (len(ids), mapping.hidden_size) or pre.dtype != torch.bfloat16:
-                raise ValueError(f"Layer {mapping.layer}: invalid Validation pre-Norm activation")
+            if pre.shape != (int(sample["length"]), mapping.hidden_size) or pre.dtype != torch.bfloat16:
+                raise ValueError(f"Layer {mapping.layer}: invalid selected Validation pre-Norm activation")
+            if packet.get("task_type") != sample["task_type"] or packet.get("selected_positions") != sample["selected_positions"]:
+                raise ValueError(f"Layer {mapping.layer}: Validation sample selection metadata mismatch")
             val_chunks.append(pre)
-            val_sample_manifest.append(dict(sample_id=sample_id, token_sha256=token_sha, offset=offset, length=len(ids)))
-            offset += len(ids)
+            val_sample_manifest.append(dict(
+                sample_id=sample["sample_id"], token_sha256=sample["token_sha256"],
+                offset=offset, length=int(sample["length"]), task_type=sample["task_type"],
+                source_length=int(sample["source_length"]), selected_positions=sample["selected_positions"],
+            ))
+            offset += int(sample["length"])
         cal_c = torch.cat(c_chunks, dim=0).contiguous()
         cal_d = torch.cat(d_chunks, dim=0).contiguous()
         val_pre = torch.cat(val_chunks, dim=0).contiguous()
@@ -537,14 +618,17 @@ def main():
     parser.add_argument("--device-map", choices=("auto_offload", "auto"), default="auto_offload")
     parser.add_argument("--offload-dir", type=Path, help="Fresh dedicated directory; required for auto_offload")
     parser.add_argument("--max-memory", help="Optional JSON object passed to the HF loader")
-    parser.add_argument("--tokens", type=int, default=2048)
-    parser.add_argument("--validation-cap", type=int)
+    parser.add_argument("--tokens", type=int, default=2048, help="Total selected rows; must divide evenly across the four task strata")
+    parser.add_argument("--task-map", type=Path, help="Optional JSON sample_id-to-task_type mapping when prepared metadata is insufficient")
+    parser.add_argument("--experiment-split", type=Path, help="Experiment-only Validation repartition manifest; borrows General/LongText docs into C/D Calibration")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic document/position sampling seed")
+    parser.add_argument("--validation-cap", type=int, help="Optional per-document prefix cap; omit to cover full documents")
     parser.add_argument("--layers", type=int, nargs="+")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--keep-samples", action="store_true")
     args = parser.parse_args()
-    if args.tokens < 1 or (args.validation_cap is not None and args.validation_cap < 1):
-        parser.error("tokens and validation-cap must be positive")
+    if args.tokens < 4 or args.tokens % 4 or (args.validation_cap is not None and args.validation_cap < 1):
+        parser.error("tokens must be positive and divisible by four; validation-cap must be positive when supplied")
     if args.device_map == "auto_offload" and args.offload_dir is None:
         parser.error("--offload-dir is required with --device-map auto_offload")
     if args.max_memory is not None:
@@ -567,6 +651,9 @@ def main():
         tokens=args.tokens,
         validation_cap=args.validation_cap,
         layers=args.layers,
+        task_map=args.task_map,
+        seed=args.seed,
+        experiment_split=args.experiment_split,
         resume=args.resume,
         keep_samples=args.keep_samples,
     )

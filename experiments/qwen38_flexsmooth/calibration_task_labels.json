@@ -1,0 +1,411 @@
+{
+  "calibration": {
+    "cal-001": {
+      "task_type": "code",
+      "source_row": 1,
+      "secondary_domain": "array/sorting",
+      "confidence": "high",
+      "rationale": "Subarray algorithm with ordered-neighbor updates; programming/data-structure task."
+    },
+    "cal-002": {
+      "task_type": "code",
+      "source_row": 2,
+      "secondary_domain": "sliding window",
+      "confidence": "high",
+      "rationale": "Maintain a valid window under max-min constraint."
+    },
+    "cal-003": {
+      "task_type": "math",
+      "source_row": 3,
+      "secondary_domain": "powers of two / greedy",
+      "confidence": "medium",
+      "rationale": "Core reasoning is binary decomposition and splitting powers of two."
+    },
+    "cal-004": {
+      "task_type": "code",
+      "source_row": 4,
+      "secondary_domain": "bitwise/greedy",
+      "confidence": "high",
+      "rationale": "Array partition algorithm using running bitwise AND."
+    },
+    "cal-005": {
+      "task_type": "code",
+      "source_row": 5,
+      "secondary_domain": "strings/frequency counting",
+      "confidence": "high",
+      "rationale": "Substring frequency and palindrome feasibility queries."
+    },
+    "cal-006": {
+      "task_type": "code",
+      "source_row": 6,
+      "secondary_domain": "dynamic programming",
+      "confidence": "high",
+      "rationale": "DP over array segments and prefix sums."
+    },
+    "cal-007": {
+      "task_type": "code",
+      "source_row": 7,
+      "secondary_domain": "sliding window/counting",
+      "confidence": "high",
+      "rationale": "Count qualifying subarrays using maximum frequency."
+    },
+    "cal-008": {
+      "task_type": "code",
+      "source_row": 8,
+      "secondary_domain": "string/DP",
+      "confidence": "high",
+      "rationale": "Optimize partitions under one character replacement."
+    },
+    "cal-009": {
+      "task_type": "code",
+      "source_row": 9,
+      "secondary_domain": "digit DP",
+      "confidence": "high",
+      "rationale": "Bounded digit/suffix counting problem."
+    },
+    "cal-010": {
+      "task_type": "code",
+      "source_row": 10,
+      "secondary_domain": "bitwise/greedy",
+      "confidence": "high",
+      "rationale": "Optimize an array reduction process using bitwise operations."
+    },
+    "cal-011": {
+      "task_type": "code",
+      "source_row": 11,
+      "secondary_domain": "string/DP",
+      "confidence": "high",
+      "rationale": "Count string replacements under a subsequence-avoidance constraint."
+    },
+    "cal-012": {
+      "task_type": "math",
+      "source_row": 12,
+      "secondary_domain": "probability/DP",
+      "confidence": "high",
+      "rationale": "Explicit probability over dice outcomes and subset sums."
+    },
+    "cal-013": {
+      "task_type": "math",
+      "source_row": 13,
+      "secondary_domain": "computational geometry",
+      "confidence": "medium",
+      "rationale": "Primary domain is 3D axis-aligned geometry and positive-area face intersection."
+    },
+    "cal-014": {
+      "task_type": "math",
+      "source_row": 14,
+      "secondary_domain": "expectation/probability",
+      "confidence": "high",
+      "rationale": "Expected-value calculation over probabilistic team merges."
+    },
+    "cal-015": {
+      "task_type": "code",
+      "source_row": 15,
+      "secondary_domain": "grid/process simulation",
+      "confidence": "high",
+      "rationale": "Iterative row/column elimination on a changing grid."
+    },
+    "cal-016": {
+      "task_type": "code",
+      "source_row": 16,
+      "secondary_domain": "tree algorithms",
+      "confidence": "high",
+      "rationale": "Tree-distance counting in a heap-shaped tree."
+    },
+    "cal-017": {
+      "task_type": "code",
+      "source_row": 17,
+      "secondary_domain": "array/greedy",
+      "confidence": "high",
+      "rationale": "Permutation-position and adjacent-swap counting."
+    },
+    "cal-018": {
+      "task_type": "code",
+      "source_row": 18,
+      "secondary_domain": "string/sliding window",
+      "confidence": "high",
+      "rationale": "Longest substring with a bounded number of equal adjacent pairs."
+    },
+    "cal-019": {
+      "task_type": "code",
+      "source_row": 19,
+      "secondary_domain": "array/sliding window",
+      "confidence": "high",
+      "rationale": "Contiguous-array scan with parity and threshold constraints."
+    },
+    "cal-020": {
+      "task_type": "code",
+      "source_row": 20,
+      "secondary_domain": "greedy/counting",
+      "confidence": "high",
+      "rationale": "Allocate bounded item frequencies to groups of increasing size."
+    },
+    "cal-021": {
+      "task_type": "code",
+      "source_row": 21,
+      "secondary_domain": "dynamic programming",
+      "confidence": "high",
+      "rationale": "Schedule resets to minimize time under a changing array sum."
+    },
+    "cal-022": {
+      "task_type": "code",
+      "source_row": 22,
+      "secondary_domain": "weighted interval scheduling",
+      "confidence": "high",
+      "rationale": "Interval DP for non-overlapping offers."
+    },
+    "cal-023": {
+      "task_type": "code",
+      "source_row": 23,
+      "secondary_domain": "string/combinatorics",
+      "confidence": "high",
+      "rationale": "Count cyclic string transformations over exactly K operations."
+    },
+    "cal-024": {
+      "task_type": "code",
+      "source_row": 24,
+      "secondary_domain": "frequency/greedy",
+      "confidence": "high",
+      "rationale": "Use element frequencies to minimize removal operations."
+    },
+    "cal-025": {
+      "task_type": "math",
+      "source_row": 25,
+      "secondary_domain": "combinatorial counting",
+      "confidence": "medium",
+      "rationale": "Count valid selections from threshold-based conditions."
+    },
+    "cal-026": {
+      "task_type": "code",
+      "source_row": 26,
+      "secondary_domain": "monotonic stack",
+      "confidence": "high",
+      "rationale": "Optimize a mountain-shaped array under per-position height bounds."
+    },
+    "cal-027": {
+      "task_type": "code",
+      "source_row": 27,
+      "secondary_domain": "greedy/scheduling",
+      "confidence": "high",
+      "rationale": "Sort and assign tasks to processor cores."
+    },
+    "cal-028": {
+      "task_type": "math",
+      "source_row": 28,
+      "secondary_domain": "bitwise optimization",
+      "confidence": "medium",
+      "rationale": "Core objective is a mathematical bitwise redistribution/optimization."
+    },
+    "cal-029": {
+      "task_type": "math",
+      "source_row": 29,
+      "secondary_domain": "arithmetic",
+      "confidence": "high",
+      "rationale": "Direct arithmetic-series reasoning over divisibility."
+    },
+    "cal-030": {
+      "task_type": "code",
+      "source_row": 30,
+      "secondary_domain": "graph/relationship scan",
+      "confidence": "high",
+      "rationale": "Determine a source/champion from pairwise dominance relations."
+    },
+    "cal-031": {
+      "task_type": "math",
+      "source_row": 31,
+      "secondary_domain": "bitwise optimization",
+      "confidence": "high",
+      "rationale": "Optimize a numeric expression over the bits of X."
+    },
+    "cal-032": {
+      "task_type": "math",
+      "source_row": 32,
+      "secondary_domain": "combinatorics",
+      "confidence": "high",
+      "rationale": "Count bounded integer compositions."
+    },
+    "cal-033": {
+      "task_type": "math",
+      "source_row": 33,
+      "secondary_domain": "number theory/counting",
+      "confidence": "high",
+      "rationale": "Count substrings under equality and modular divisibility conditions."
+    },
+    "cal-034": {
+      "task_type": "math",
+      "source_row": 34,
+      "secondary_domain": "combinatorial counting",
+      "confidence": "medium",
+      "rationale": "Count valid partitions under a global uniqueness constraint."
+    },
+    "cal-035": {
+      "task_type": "code",
+      "source_row": 35,
+      "secondary_domain": "array/simulation",
+      "confidence": "high",
+      "rationale": "Simple sequential state update over device battery levels."
+    },
+    "cal-036": {
+      "task_type": "code",
+      "source_row": 36,
+      "secondary_domain": "string/sliding window",
+      "confidence": "high",
+      "rationale": "Substring counting with character-frequency and adjacency constraints."
+    },
+    "cal-037": {
+      "task_type": "code",
+      "source_row": 37,
+      "secondary_domain": "string/greedy",
+      "confidence": "high",
+      "rationale": "Optimize greedy string partitioning after a single edit."
+    },
+    "cal-038": {
+      "task_type": "code",
+      "source_row": 38,
+      "secondary_domain": "string/search",
+      "confidence": "high",
+      "rationale": "Locate pattern occurrences and test distance constraints."
+    },
+    "cal-039": {
+      "task_type": "code",
+      "source_row": 39,
+      "secondary_domain": "array/optimization",
+      "confidence": "high",
+      "rationale": "Choose two cut positions to minimize subarray-start costs."
+    },
+    "cal-040": {
+      "task_type": "code",
+      "source_row": 40,
+      "secondary_domain": "array/prefix sums",
+      "confidence": "high",
+      "rationale": "Optimize a subarray sum under endpoint-value constraints."
+    },
+    "cal-041": {
+      "task_type": "code",
+      "source_row": 41,
+      "secondary_domain": "string/periodicity",
+      "confidence": "high",
+      "rationale": "Find the earliest shift/replacement count restoring a string."
+    },
+    "cal-042": {
+      "task_type": "code",
+      "source_row": 42,
+      "secondary_domain": "string/trie/prefix matching",
+      "confidence": "high",
+      "rationale": "Count ordered string pairs satisfying prefix and suffix conditions."
+    },
+    "cal-043": {
+      "task_type": "math",
+      "source_row": 43,
+      "secondary_domain": "combinatorics/frequency allocation",
+      "confidence": "medium",
+      "rationale": "Reason about character-pair supply and odd-length palindrome capacity."
+    },
+    "cal-044": {
+      "task_type": "code",
+      "source_row": 44,
+      "secondary_domain": "counting/state tracking",
+      "confidence": "high",
+      "rationale": "Track wins and first-to-tie condition in a sequence."
+    },
+    "cal-045": {
+      "task_type": "code",
+      "source_row": 45,
+      "secondary_domain": "grid graph search",
+      "confidence": "high",
+      "rationale": "Shortest-path/state-space search over special grid cells."
+    },
+    "cal-046": {
+      "task_type": "code",
+      "source_row": 46,
+      "secondary_domain": "simulation/hash map",
+      "confidence": "high",
+      "rationale": "Simulate movement and one-time recovery at visited coordinates."
+    },
+    "cal-047": {
+      "task_type": "code",
+      "source_row": 47,
+      "secondary_domain": "dynamic programming",
+      "confidence": "high",
+      "rationale": "DP over keyboard state and action costs."
+    },
+    "cal-048": {
+      "task_type": "math",
+      "source_row": 48,
+      "secondary_domain": "geometry/combinatorics",
+      "confidence": "high",
+      "rationale": "Reason about rectangular cuts and the distribution of points among pieces."
+    },
+    "cal-049": {
+      "task_type": "code",
+      "source_row": 49,
+      "secondary_domain": "disjoint-set union",
+      "confidence": "high",
+      "rationale": "Maintain connectivity under hypothetical edge additions."
+    },
+    "cal-050": {
+      "task_type": "code",
+      "source_row": 50,
+      "secondary_domain": "basic string transformation",
+      "confidence": "high",
+      "rationale": "Direct implementation of a deterministic string operation."
+    },
+    "cal-051": {
+      "task_type": "code",
+      "source_row": 51,
+      "secondary_domain": "string/palindrome",
+      "confidence": "high",
+      "rationale": "Check ordered string pairs with prefix/suffix structure."
+    },
+    "cal-052": {
+      "task_type": "code",
+      "source_row": 52,
+      "secondary_domain": "stack/string reduction",
+      "confidence": "high",
+      "rationale": "Apply a local string-reduction rule until fixed point."
+    },
+    "cal-053": {
+      "task_type": "math",
+      "source_row": 53,
+      "secondary_domain": "combinatorics/counting",
+      "confidence": "high",
+      "rationale": "Count ordered index triples by values and MEX."
+    },
+    "cal-054": {
+      "task_type": "code",
+      "source_row": 54,
+      "secondary_domain": "bitset/string scan",
+      "confidence": "high",
+      "rationale": "Find the longest consecutive run of days satisfying all schedules."
+    },
+    "cal-055": {
+      "task_type": "code",
+      "source_row": 55,
+      "secondary_domain": "grid/dynamic programming",
+      "confidence": "high",
+      "rationale": "Count square subregions avoiding a sparse set of blocked cells."
+    },
+    "cal-056": {
+      "task_type": "math",
+      "source_row": 56,
+      "secondary_domain": "combinatorics/DP",
+      "confidence": "high",
+      "rationale": "Count valid parenthesis assignments under prefix-balance constraints."
+    },
+    "cal-057": {
+      "task_type": "math",
+      "source_row": 57,
+      "secondary_domain": "numerical representation",
+      "confidence": "high",
+      "rationale": "Output a fixed mathematical constant truncated to a requested precision."
+    },
+    "cal-058": {
+      "task_type": "math",
+      "source_row": 58,
+      "secondary_domain": "expectation/probability",
+      "confidence": "high",
+      "rationale": "Same underlying tournament expectation problem as row 14; appears to be a near-duplicate."
+    }
+  },
+  "classification_note": "Candidate manual content classification from the official qwen3_cot_vlm_text index.jsonl. The merge command verifies sample IDs and row numbers; inspect classification_report.md before formal use."
+}
