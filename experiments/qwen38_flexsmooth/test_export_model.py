@@ -9,24 +9,27 @@ from . import export_model as exporter
 
 
 def test_offset_norm_transform_uses_gamma_plus_one():
-    gamma = torch.tensor([0.25, -0.5, 0.125], dtype=torch.bfloat16)
-    scale = torch.tensor([2.0, 4.0, 0.5], dtype=torch.bfloat16)
+    # The first channel has a very small effective gamma. BF16 arithmetic on
+    # (gamma + 1) rounds away a material part of it.
+    gamma = torch.tensor([-0.99609375, -0.9921875, 0.125], dtype=torch.bfloat16)
+    scale = torch.tensor([1.296875, 0.703125, 0.5], dtype=torch.bfloat16)
 
     actual = exporter.transform_norm_weight(gamma, scale, offset=1.0)
-    expected = (gamma + 1.0) * scale.reciprocal() - 1.0
+    expected = (gamma.float() + 1.0) / scale.float() - 1.0
+    legacy_bf16 = (gamma + 1.0) * scale.reciprocal() - 1.0
 
+    assert actual.dtype == torch.float32
     assert torch.equal(actual, expected)
-    assert not torch.equal(actual, gamma * scale.reciprocal())
+    assert not torch.equal(actual, legacy_bf16.float())
 
 
 def test_norm_bias_is_compensated_but_qkv_bias_is_not_part_of_weight_transform():
     bias = torch.tensor([0.25, -0.5], dtype=torch.bfloat16)
     scale = torch.tensor([2.0, 4.0], dtype=torch.bfloat16)
 
-    assert torch.equal(
-        exporter.transform_norm_bias(bias, scale),
-        bias * scale.reciprocal(),
-    )
+    actual = exporter.transform_norm_bias(bias, scale)
+    assert actual.dtype == torch.float32
+    assert torch.equal(actual, bias.float() / scale.float())
 
 
 def test_qkv_transform_scales_input_columns():
@@ -76,19 +79,22 @@ def test_merge_replaces_only_explicit_allowlist(tmp_path):
     source = tmp_path / "source"
     original = _make_checkpoint(source)
     target = tmp_path / "target"
+    key_norm = "model.language_model.layers.3.input_layernorm.weight"
     key_w = "model.language_model.layers.3.self_attn.q_proj.weight"
     key_s = "model.language_model.layers.3.self_attn.q_proj.weight_scale"
     replacements = {
+        key_norm: torch.tensor([0.2, 0.3], dtype=torch.float32),
         key_w: torch.tensor([[9.0, 8.0]], dtype=torch.float32),
         key_s: torch.tensor([[7, 6]], dtype=torch.uint8),
     }
 
     audit = exporter.write_merged_checkpoint(source, target, replacements)
 
-    assert audit["replacement_tensor_count"] == 2
-    assert audit["unchanged_tensor_count"] == 3
+    assert audit["replacement_tensor_count"] == 3
+    assert audit["unchanged_tensor_count"] == 2
     assert audit["all_non_replacement_tensors_identical"] is True
     with safe_open(target / "model.safetensors", framework="pt", device="cpu") as stream:
+        assert stream.get_tensor(key_norm).dtype == torch.float32
         assert torch.equal(stream.get_tensor(key_w), replacements[key_w])
         assert torch.equal(stream.get_tensor(key_s), replacements[key_s])
         for key in original:
@@ -140,3 +146,17 @@ def test_storage_audit_distinguishes_fp8_signed_zero_and_dtype():
     assert exporter._same_storage(positive_zero, positive_zero.clone())
     assert not exporter._same_storage(positive_zero, negative_zero)
     assert not exporter._same_storage(positive_zero, positive_zero.view(torch.uint8))
+
+
+def test_norm_weight_fp32_export_does_not_round_effective_gamma_back_to_bf16():
+    gamma = torch.tensor([-0.99609375], dtype=torch.bfloat16)
+    scale = torch.tensor([1.296875], dtype=torch.bfloat16)
+    transformed = exporter.transform_norm_weight(gamma, scale)
+
+    effective_gamma = 1.0 + transformed
+    expected = (1.0 + gamma.double()) / scale.double()
+    assert transformed.dtype == torch.float32
+    assert torch.equal(transformed, (expected - 1.0).float())
+    # For this offset in (-1, -0.5), half a storage ULP is 2**-25.
+    torch.testing.assert_close(effective_gamma.double(), expected, rtol=0, atol=2**-25)
+    assert not torch.equal(effective_gamma.to(torch.bfloat16), effective_gamma)

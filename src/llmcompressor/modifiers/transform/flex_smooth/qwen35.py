@@ -115,7 +115,8 @@ def qwen35_full_attention_qkv_mappings(
 
     Qwen3.5 RMSNorm stores an offset parameter and computes ``norm(x) * (1 + w)``.
     ``source_weight_offset=1`` tells the shared scale application to preserve that
-    parameterization exactly while applying the usual norm-to-linear compensation.
+    parameterization, compute the effective gamma in FP32, and retain the transformed
+    offset parameter in FP32 storage while applying norm-to-linear compensation.
     """
     config = _text_config(model)
     decoder_layers = _decoder_layers(model)

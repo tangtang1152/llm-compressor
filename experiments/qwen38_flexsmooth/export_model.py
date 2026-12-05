@@ -23,6 +23,9 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from llmcompressor.modifiers.transform.flex_smooth.mappings import (
+    scale_norm_weight,
+)
 from . import block_forward_core as block_core
 from .storage import checkpoint_hashes, file_sha256, tensor_hash
 
@@ -312,19 +315,22 @@ def validate_scale(scale: torch.Tensor, hidden_size: int) -> torch.Tensor:
 def transform_norm_weight(
     weight: torch.Tensor, scale: torch.Tensor, offset: float = NORM_WEIGHT_OFFSET
 ) -> torch.Tensor:
-    """Match FlexSmooth's affine offset-norm compensation in storage dtype."""
-    scale = validate_scale(scale, weight.numel()).to(dtype=weight.dtype)
-    factor = scale.reciprocal()
-    transformed = (weight + offset) * factor - offset
+    """Transform an offset Norm in FP32 and retain its effective gamma precision."""
+    scale = validate_scale(scale, weight.numel())
+    transformed = scale_norm_weight(weight, scale, offset)
     if not torch.isfinite(transformed).all():
         raise ValueError("Norm compensation produced nonfinite values")
     return transformed.contiguous()
 
 
 def transform_norm_bias(bias: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Match FlexSmooth's source-norm bias compensation (bias / scale)."""
-    scale = validate_scale(scale, bias.numel()).to(dtype=bias.dtype)
-    transformed = bias * scale.reciprocal()
+    """Transform a source Norm bias in FP32 and retain its precision."""
+    scale = validate_scale(scale, bias.numel())
+    compute_dtype = torch.float64 if bias.dtype == torch.float64 else torch.float32
+    transformed = (
+        bias.to(dtype=compute_dtype)
+        / scale.to(device=bias.device, dtype=compute_dtype)
+    )
     if not torch.isfinite(transformed).all():
         raise ValueError("Norm bias compensation produced nonfinite values")
     return transformed.contiguous()
@@ -560,11 +566,21 @@ def build_variant_replacements(
         original_affine = 1.0 + norm_weight.float()
         restored_affine = (1.0 + replacements[norm_weight_key].float()) * scale.float()
         norm_affine_max_abs = float((restored_affine - original_affine).abs().max().item())
+        if norm_affine_max_abs > 5e-6:
+            raise ValueError(
+                f"{mapping}: FP32 Norm compensation identity error is too large "
+                f"({norm_affine_max_abs:.6g})"
+            )
         if source_has_norm_bias:
             norm_bias_error = float(
                 (replacements[norm_bias_key].float() * scale.float() - source[norm_bias_key].float())
                 .abs().max().item()
             )
+            if norm_bias_error > 5e-6:
+                raise ValueError(
+                    f"{mapping}: FP32 Norm bias compensation identity error is too large "
+                    f"({norm_bias_error:.6g})"
+                )
 
         layer_reports.append({
             "mapping": mapping,
@@ -575,6 +591,10 @@ def build_variant_replacements(
             "search_loss": run["loss"],
             "scale_sha256_after_bf16_cast": scale_hash,
             "source_qkv_weight_sha256": actual_hash,
+            "norm_weight_storage_dtype": str(replacements[norm_weight_key].dtype),
+            "norm_bias_storage_dtype": (
+                str(replacements[norm_bias_key].dtype) if source_has_norm_bias else None
+            ),
             "norm_affine_identity_max_abs": norm_affine_max_abs,
             "norm_bias_identity_max_abs": norm_bias_error,
             "qkv": qkv_reports,
@@ -838,8 +858,13 @@ def export(args) -> dict:
             "transform": {
                 "mapping_count": 16,
                 "source_weight_offset": NORM_WEIGHT_OFFSET,
-                "norm_weight": "(1 + gamma) / S - 1",
-                "norm_bias": "bias / S (only if present)",
+                "norm_weight": "FP32: ((1 + gamma_bf16) / S_bf16) - 1; stored as FP32",
+                "norm_bias": "FP32: bias_bf16 / S_bf16; stored as FP32 (only if present)",
+                "norm_parameter_storage_dtype": "float32",
+                "runtime_dtype_requirement": (
+                    "The model loader must preserve per-tensor FP32 Norm parameters; "
+                    "a global BF16 load dtype may cast them back to BF16."
+                ),
                 "qkv_weight": "W * S, in BF16 storage dtype before MXFP8 RTN",
                 "qkv_bias": "unchanged",
                 "o_proj": "unchanged Mixed RTN",

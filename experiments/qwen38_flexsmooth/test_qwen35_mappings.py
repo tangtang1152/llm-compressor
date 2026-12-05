@@ -143,3 +143,23 @@ def test_default_norm_scaling_keeps_existing_standard_norm_semantics():
     weight = torch.tensor([0.25, -0.2, 0.1])
     scale = torch.tensor([2.0, 0.5, 4.0])
     torch.testing.assert_close(scale_norm_weight(weight, scale), weight / scale)
+
+
+def test_bf16_offset_norm_parameter_is_promoted_to_fp32():
+    model = DummyModel(_types()).to(dtype=torch.bfloat16)
+    mapping = qwen35_full_attention_qkv_mappings(model, layers=[3])[0]
+    norm = model.get_submodule(mapping.source)
+    with torch.no_grad():
+        norm.weight[0] = torch.tensor(-0.99609375, dtype=torch.bfloat16)
+    original = norm.weight.detach().clone()
+    scale = torch.tensor(
+        [1.296875, 0.703125, 1.0, 1.125, 0.875, 1.25, 0.75, 1.5],
+        dtype=torch.bfloat16,
+    )
+
+    apply_scales(model, mapping, scale)
+
+    expected = (original.float() + 1.0) / scale.float() - 1.0
+    assert norm.weight.dtype == torch.float32
+    assert torch.equal(norm.weight, expected)
+    assert model.get_submodule(mapping.consumers[0]).weight.dtype == torch.bfloat16

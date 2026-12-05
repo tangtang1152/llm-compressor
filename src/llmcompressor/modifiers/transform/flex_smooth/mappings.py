@@ -9,7 +9,11 @@ from typing import Literal
 import torch
 from compressed_tensors.distributed import is_distributed, is_source_process
 from compressed_tensors.offload import align_module_device, update_offload_parameter
-from compressed_tensors.offload.cache import DistributedCPUCache, DistributedDiskCache
+from compressed_tensors.offload.cache import (
+    DistributedCPUCache,
+    DistributedDiskCache,
+    OffloadCache,
+)
 from torch import nn
 
 from llmcompressor.modifiers.transform.utils.distributed import finish_transform_phase
@@ -142,7 +146,16 @@ def apply_scales(model: nn.Module, mapping: SmoothMapping, scale: torch.Tensor):
             cache = module._parameters
             shared = isinstance(cache, (DistributedCPUCache, DistributedDiskCache))
             if not is_distributed() or not shared or is_source_process():
-                update_offload_parameter(module, name, value)
+                if isinstance(cache, OffloadCache):
+                    update_offload_parameter(module, name, value)
+                else:
+                    parameter = cache[name]
+                    if parameter.dtype != value.dtype:
+                        # Keep the Parameter object (and its loader attributes), but
+                        # allow offset Norm parameters to move from BF16 to FP32.
+                        parameter.data = value.to(device=parameter.device)
+                    else:
+                        update_offload_parameter(module, name, value)
             else:
                 backing = cache.offloaded_values[name]
                 resident = cache.keep_onloaded_values.get(backing)
@@ -161,10 +174,17 @@ def scale_norm_weight(
     Standard norms store gamma directly. Qwen3.5 stores gamma - 1, so the
     effective gamma must be divided by ``scale`` before converting back.
     """
-    factor = scale.reciprocal()
-    if offset:
-        return (weight + offset) * factor - offset
-    return weight * factor
+    if not offset:
+        return weight * scale.to(device=weight.device, dtype=weight.dtype).reciprocal()
+
+    # Offset norms can have an effective gamma close to zero while the stored
+    # parameter is close to -1. Do not add/subtract the offset or divide in
+    # BF16: that rounds away a substantial fraction of the effective gamma.
+    compute_dtype = torch.float64 if weight.dtype == torch.float64 else torch.float32
+    weight_fp = weight.to(dtype=compute_dtype)
+    scale_fp = scale.to(device=weight.device, dtype=compute_dtype)
+    transformed = (weight_fp + offset) / scale_fp - offset
+    return transformed.contiguous()
 
 
 def _prepare_scale_updates(model, mapping, scale):
@@ -197,10 +217,43 @@ def _prepare_scale_updates(model, mapping, scale):
                 updated = module.weight.detach() * factor
             if not torch.isfinite(updated).all():
                 raise ValueError(f"Nonfinite smoothed weight: {name}")
+            if (
+                name == mapping.source
+                and mapping.kind == "norm-linear"
+                and mapping.source_weight_offset
+                and isinstance(module._parameters, OffloadCache)
+                and module.weight.dtype != updated.dtype
+            ):
+                raise ValueError(
+                    "FP32 offset-Norm parameter promotion is not supported for "
+                    "OffloadCache-backed modules; materialize the Norm before "
+                    "applying this mapping"
+                )
             pending.append((module, "weight", updated))
             if name == mapping.source and getattr(module, "bias", None) is not None:
-                updated_bias = module.bias.detach() * factor.flatten()
+                if mapping.source_weight_offset:
+                    compute_dtype = (
+                        torch.float64
+                        if module.bias.dtype == torch.float64
+                        else torch.float32
+                    )
+                    updated_bias = (
+                        module.bias.detach().to(dtype=compute_dtype)
+                        / local.to(dtype=compute_dtype)
+                    )
+                else:
+                    updated_bias = module.bias.detach() * factor.flatten()
                 if not torch.isfinite(updated_bias).all():
                     raise ValueError(f"Nonfinite smoothed bias: {name}")
+                if (
+                    mapping.source_weight_offset
+                    and isinstance(module._parameters, OffloadCache)
+                    and module.bias.dtype != updated_bias.dtype
+                ):
+                    raise ValueError(
+                        "FP32 offset-Norm bias promotion is not supported for "
+                        "OffloadCache-backed modules; materialize the Norm before "
+                        "applying this mapping"
+                    )
                 pending.append((module, "bias", updated_bias))
     return pending
