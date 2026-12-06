@@ -48,3 +48,21 @@ def test_validation_verifies_source_and_retained_tokens(tmp_path, monkeypatch):
     sample["token_sha256"] = digest
     with pytest.raises(ValueError, match="retained token identity"):
         mlp_capture._validation_records(tmp_path, cache, None)
+
+
+def test_calibration_prefix_keeps_mask_and_token_provenance():
+    import hashlib
+    import json
+    from .mlp_capture import _calibration_prefix
+
+    def digest(ids):
+        return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+
+    records = [("long", digest([5, 4, 3]), [5, 4, 3], [0, 1, 1]),
+               ("short", digest([8]), [8], [1])]
+    retained, metadata = _calibration_prefix(records, "dataset", 2)
+    assert retained == [("long", digest([5, 4]), [5, 4], [0, 1]), records[1]]
+    assert metadata[0] == dict(sample_id="long", original_length=3, retained_length=2,
+                               dropped_length=1, original_token_sha256=digest([5, 4, 3]),
+                               retained_token_sha256=digest([5, 4]))
+    assert metadata[1]["original_token_sha256"] == metadata[1]["retained_token_sha256"]

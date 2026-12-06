@@ -1,9 +1,7 @@
 """Sequential BF16 capture for Qwen3.8 MLP C/D mappings.
 
-Calibration stores only the 2048 selected C and D activation rows used by
-Search. Validation stores the pre-RMSNorm MLP inputs for the accepted per-document
-prefix view. This lets Block Forward replay native Qwen RMSNorm + MLP without
-storing the much larger post-gating D activation for Validation.
+Source documents or their configured prefixes are forwarded. Only selected Calibration C/D rows and
+selected Validation pre-RMSNorm rows are persisted.
 """
 from __future__ import annotations
 
@@ -83,6 +81,19 @@ def _ordered_calibration_records(dataset_dir: Path, p0_cache: dict):
             raise ValueError(f"Calibration token identity mismatch: {sample_id}")
         ordered.append((sample_id, token_sha, ids, mask))
     return ordered, dataset_sha
+
+
+def _calibration_prefix(records, dataset_sha, cap):
+    from .validation_prefix import prefix_view
+
+    retained, metadata = prefix_view(
+        [(sid, digest, ids) for sid, digest, ids, _ in records], dataset_sha, cap
+    )
+    batches = [
+        (sid, digest, ids, original[3][:cap])
+        for (sid, digest, ids), original in zip(retained, records, strict=True)
+    ]
+    return batches, metadata["samples"]
 
 
 def _validation_records(dataset_dir: Path, p0_cache: dict, requested_cap: int | None):
@@ -236,8 +247,12 @@ def capture_mlp(
     task_map: Path | None = None,
     seed: int = 42,
     experiment_split: Path | None = None,
+    max_seq_len: int | None = None,
 ):
     from .offload import QwenSequentialRunner
+
+    if max_seq_len is not None and (max_seq_len < 1 or validation_cap is not None):
+        raise ValueError("max_seq_len must be positive and used without validation_cap")
 
     p0_calibration_cache = Path(p0_calibration_cache)
     p0_validation_cache = Path(p0_validation_cache)
@@ -259,8 +274,13 @@ def capture_mlp(
 
     calibration_records, calibration_sha = _ordered_calibration_records(dataset_dir, cal_cache)
     validation_records, validation_samples, validation_sha, validation_prefix, cap = _validation_records(
-        dataset_dir, val_cache, validation_cap
+        dataset_dir, val_cache, max_seq_len if max_seq_len is not None else validation_cap
     )
+    calibration_prefix_samples = None
+    if max_seq_len is not None:
+        calibration_records, calibration_prefix_samples = _calibration_prefix(
+            calibration_records, calibration_sha, max_seq_len
+        )
     original_calibration_records = list(calibration_records)
     original_validation_records = list(validation_records)
     try:
@@ -300,12 +320,22 @@ def capture_mlp(
 
     calibration_source_samples = build_sample_rows(calibration_records, calibration_source_split)
     validation_source_samples = build_sample_rows(validation_records, validation_source_split)
+    for key in ("sample_id", "token_sha256"):
+        if {row[key] for row in calibration_source_samples}.intersection(
+            row[key] for row in validation_source_samples
+        ):
+            raise ValueError(f"Calibration and Validation overlap on {key}")
     selection, cal_samples, positions = task_balanced_selection(
         calibration_source_samples, cal_categories, total_budget=tokens, seed=seed, split="calibration"
     )
     validation_selection, validation_samples, validation_positions = task_balanced_selection(
         validation_source_samples, val_categories, total_budget=tokens, seed=seed, split="validation"
     )
+    selection["source_samples_sha256"] = object_hash(calibration_source_samples)
+    validation_selection["source_samples_sha256"] = object_hash(validation_source_samples)
+    for plan in (selection, validation_selection):
+        print(f"{plan['split']}: {plan['effective_budget']}/{plan['requested_budget']} tokens per task, "
+              f"{plan['budget']} rows; available={plan['available_tokens_per_task']}", flush=True)
     cal_by_id = {str(record[0]): record for record in calibration_records}
     val_by_id = {str(record[0]): record for record in validation_records}
     calibration_records = [cal_by_id[sample["sample_id"]] for sample in cal_samples]
@@ -339,6 +369,12 @@ def capture_mlp(
         "dtype": "torch.bfloat16",
         "device_map": device_map,
     }
+    if max_seq_len is not None:
+        identity_data.update(
+            max_seq_len=max_seq_len,
+            forward_sequence_policy="per_document_prefix_v1",
+            source_calibration_prefix_samples=calibration_prefix_samples,
+        )
     identity = object_hash(identity_data)
     torch.set_num_threads(1)
     output.mkdir(parents=True, exist_ok=True)
@@ -534,8 +570,7 @@ def capture_mlp(
     run_split("calibration", calibration_records, cal_samples, positions)
     run_split("validation", validation_records, validation_samples, validation_positions)
 
-    # Aggregate one layer at a time. This keeps host memory bounded to one
-    # Validation layer (~1 GiB at the current sequence cap), not all 64 layers.
+    # Aggregate one layer of selected rows at a time.
     layer_records = {}
     for mapping in mappings:
         c_chunks, d_chunks, val_chunks = [], [], []
@@ -566,10 +601,13 @@ def capture_mlp(
             raise ValueError(f"Layer {mapping.layer}: Calibration C/D activations must be BF16")
         if not torch.isfinite(cal_c).all() or not torch.isfinite(cal_d).all() or not torch.isfinite(val_pre).all():
             raise ValueError(f"Layer {mapping.layer}: nonfinite captured MLP activations")
-        if cal_c.shape != (tokens, mapping.hidden_size):
-            raise ValueError(f"Layer {mapping.layer}: C rows {tuple(cal_c.shape)} != ({tokens}, {mapping.hidden_size})")
-        if cal_d.shape != (tokens, mapping.intermediate_size):
-            raise ValueError(f"Layer {mapping.layer}: D rows {tuple(cal_d.shape)} != ({tokens}, {mapping.intermediate_size})")
+        cal_rows = selection["budget"]
+        if val_pre.shape != (validation_selection["budget"], mapping.hidden_size):
+            raise ValueError(f"Layer {mapping.layer}: Validation shape differs from the selected row budget")
+        if cal_c.shape != (cal_rows, mapping.hidden_size):
+            raise ValueError(f"Layer {mapping.layer}: C rows {tuple(cal_c.shape)} != ({cal_rows}, {mapping.hidden_size})")
+        if cal_d.shape != (cal_rows, mapping.intermediate_size):
+            raise ValueError(f"Layer {mapping.layer}: D rows {tuple(cal_d.shape)} != ({cal_rows}, {mapping.intermediate_size})")
         payload = {
             "schema": 1,
             "kind": "qwen38-mlp-cd-layer-capture",
@@ -618,11 +656,13 @@ def main():
     parser.add_argument("--device-map", choices=("auto_offload", "auto"), default="auto_offload")
     parser.add_argument("--offload-dir", type=Path, help="Fresh dedicated directory; required for auto_offload")
     parser.add_argument("--max-memory", help="Optional JSON object passed to the HF loader")
-    parser.add_argument("--tokens", type=int, default=2048, help="Total selected rows; must divide evenly across the four task strata")
+    parser.add_argument("--tokens", type=int, default=2048, help="Maximum rows per split; divided evenly across the four tasks and limited by the smallest task")
     parser.add_argument("--task-map", type=Path, help="Optional JSON sample_id-to-task_type mapping when prepared metadata is insufficient")
     parser.add_argument("--experiment-split", type=Path, help="Experiment-only Validation repartition manifest; borrows General/LongText docs into C/D Calibration")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic document/position sampling seed")
-    parser.add_argument("--validation-cap", type=int, help="Optional per-document prefix cap; omit to cover full documents")
+    caps = parser.add_mutually_exclusive_group()
+    caps.add_argument("--max-seq-len", type=int, help="Forward at most this many prefix tokens per document in both splits")
+    caps.add_argument("--validation-cap", type=int, help="Optional per-document prefix cap; omit to cover full documents")
     parser.add_argument("--layers", type=int, nargs="+")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--keep-samples", action="store_true")
@@ -650,6 +690,7 @@ def main():
         max_memory=args.max_memory,
         tokens=args.tokens,
         validation_cap=args.validation_cap,
+        max_seq_len=args.max_seq_len,
         layers=args.layers,
         task_map=args.task_map,
         seed=args.seed,

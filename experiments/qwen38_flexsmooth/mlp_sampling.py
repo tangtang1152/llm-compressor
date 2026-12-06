@@ -254,7 +254,8 @@ def task_balanced_selection(
         raise ValueError(f"Token budget must be divisible by {len(TASK_TYPES)} task types")
     if not samples:
         raise ValueError("Cannot sample an empty split")
-    quota = total_budget // len(TASK_TYPES)
+    requested_budget = total_budget // len(TASK_TYPES)
+    available = dict.fromkeys(TASK_TYPES, 0)
     seen_ids: set[str] = set()
     cursor = 0
     for sample in samples:
@@ -265,18 +266,21 @@ def task_balanced_selection(
             raise ValueError("Sample IDs must be unique and offsets contiguous with positive lengths")
         if sample_id not in categories or categories[sample_id] not in TASK_TYPES:
             raise ValueError(f"Missing/invalid task category for {sample_id}")
+        available[categories[sample_id]] += length
         seen_ids.add(sample_id)
         cursor += length
     if not seen_ids.issubset(categories):
         raise ValueError(f"Task metadata missing sample IDs: {sorted(seen_ids - set(categories))[:12]}")
 
+    quota = min(requested_budget, min(available.values()))
+    if quota == 0:
+        raise ValueError(f"Cannot balance {split}: empty task stratum in {available}")
+
     per_task_allocations: dict[str, dict[str, int]] = {}
-    task_documents: dict[str, list[dict]] = {}
     for task_type in TASK_TYPES:
         documents = [sample for sample in samples if categories[str(sample["sample_id"])] == task_type]
         allocation = _allocate_equal_document_counts(documents, quota, seed, split, task_type)
         per_task_allocations[task_type] = allocation
-        task_documents[task_type] = documents
 
     selected_samples: list[dict] = []
     positions_by_sample: list[list[int]] = []
@@ -318,14 +322,21 @@ def task_balanced_selection(
         selected_global_indices.extend(int(sample["offset"]) + position for position in positions)
         selected_ids.extend(f"{sample['token_sha256']}:{position}" for position in positions)
 
-    if output_offset != total_budget or any(task_counts[t] != quota for t in TASK_TYPES):
+    if output_offset != quota * len(TASK_TYPES) or any(task_counts[t] != quota for t in TASK_TYPES):
         raise AssertionError(f"Task-balanced selection did not meet exact quotas: {task_counts}")
     selection = {
         "policy": "task_equal_document_equal_stratified_discrete_v1",
         "split": split,
         "seed": int(seed),
         "total_rows": cursor,
-        "budget": int(total_budget),
+        "budget": output_offset,
+        "budget_policy": "per_split_min_capacity_v1",
+        "requested_budget": requested_budget,
+        "effective_budget": quota,
+        "available_tokens_per_task": available,
+        "selected_tokens_per_document": {
+            sid: per_task_allocations[categories[sid]].get(sid, 0) for sid in sorted(seen_ids)
+        },
         "tokens_per_task": int(quota),
         "task_types": list(TASK_TYPES),
         "task_counts": task_counts,
