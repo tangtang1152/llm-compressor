@@ -20,6 +20,7 @@ from .mlp_block_forward_core import (
     assert_fp32_equivalence,
     build_modes,
     build_variant_weights,
+    norm_gamma_precision_diagnostics,
     quantized_mlp_forward,
     transform_equivalence,
 )
@@ -199,6 +200,16 @@ def evaluate_layer(
 
     quantized_stats = {mode.key: MetricAccumulator() for mode in modes}
     bf16_equivalence = {mode.key: MetricAccumulator() for mode in modes if mode.smooth}
+    # Run the old BF16 Norm-offset path only for C-only modes. This isolates
+    # the contribution of gamma-1 storage quantization without duplicating all
+    # six C-containing C+D variants.
+    bf16_legacy_equivalence = {
+        key: MetricAccumulator() for key in ("C/W-only", "C/W+A")
+    }
+    norm_gamma_precision = [
+        {"objective": objective, **norm_gamma_precision_diagnostics(norm_weight_cpu, c_scales[objective])}
+        for objective in ("W-only", "W+A")
+    ]
     documents = []
     counters = dict(weight_qdq=build_counts["weight_qdq"], activation_qdq=0)
     cache_parity = None
@@ -243,6 +254,19 @@ def evaluate_layer(
                     max_abs = (bf_ref.float() - reference.float()).abs().max().item()
                     raise ValueError(f"Layer {layer}: explicit MLP core differs from native Qwen MLP (max_abs={max_abs})")
                 bf16_equivalence[mode.key].update(bf_ref, bf_out)
+                if mode.key in bf16_legacy_equivalence:
+                    legacy_ref, legacy_out = transform_equivalence(
+                        mlp, norm, pre_norm, base_weights_device,
+                        norm.weight.detach(), c_scale, d_scale,
+                        dtype=torch.bfloat16, legacy_norm=True,
+                    )
+                    if not torch.equal(legacy_ref, reference):
+                        max_abs = (legacy_ref.float() - reference.float()).abs().max().item()
+                        raise ValueError(
+                            f"Layer {layer}: legacy BF16 Norm diagnostic differs from native MLP "
+                            f"(max_abs={max_abs})"
+                        )
+                    bf16_legacy_equivalence[mode.key].update(legacy_ref, legacy_out)
                 if selected_ordinal < fp32_samples:
                     fp32_result = assert_fp32_equivalence(
                         mlp, norm, pre_norm.float(), base_weights_device,
@@ -288,6 +312,7 @@ def evaluate_layer(
             "weight_qdq_total": 3,
         })
     bf16_rows = [{"mode": key, **acc.result()} for key, acc in bf16_equivalence.items()]
+    bf16_legacy_rows = [{"mode": key, **acc.result()} for key, acc in bf16_legacy_equivalence.items()]
     # The hard FP32 gate is checked per sample above; report the observed maximum
     # from those exact per-sample records, not from a dummy pooled accumulator.
     fp32_by_mode = {}
@@ -336,6 +361,8 @@ def evaluate_layer(
         "summary": summary,
         "documents": documents,
         "bf16_equivalence": bf16_rows,
+        "bf16_legacy_equivalence": bf16_legacy_rows,
+        "norm_gamma_precision": norm_gamma_precision,
         "fp32_equivalence": fp32_rows,
         "search_diagnostics": search_diagnostics,
         "cache_parity": cache_parity,
@@ -419,6 +446,28 @@ def _write_report(output: Path, results: list[dict], capture: dict, search: dict
         baseline = task_baseline.get(row["task_type"])
         row["delta_nrmse_vs_nosmooth"] = None if baseline is None else row["pooled_nrmse"] - baseline
     _write_csv(output / "mlp_task_summary.csv", task_rows)
+
+    norm_gamma_rows = []
+    legacy_ablation_rows = []
+    for result in results:
+        for row in result.get("norm_gamma_precision", []):
+            norm_gamma_rows.append({"layer": result["layer"], **row})
+        corrected_by_mode = {row["mode"]: row for row in result.get("bf16_equivalence", [])}
+        for row in result.get("bf16_legacy_equivalence", []):
+            corrected = corrected_by_mode[row["mode"]]
+            legacy_ablation_rows.append({
+                "layer": result["layer"],
+                "mode": row["mode"],
+                "legacy_nrmse": row["nrmse"],
+                "corrected_nrmse": corrected["nrmse"],
+                "legacy_max_abs": row["max_abs"],
+                "corrected_max_abs": corrected["max_abs"],
+                "legacy_over_corrected_nrmse": (
+                    row["nrmse"] / corrected["nrmse"] if corrected["nrmse"] > 0 else None
+                ),
+            })
+    _write_csv(output / "mlp_norm_gamma_precision.csv", norm_gamma_rows)
+    _write_csv(output / "mlp_bf16_norm_ablation.csv", legacy_ablation_rows)
 
     lines = [
         "# Qwen3.8 MLP C/D MXFP4 Block Forward",

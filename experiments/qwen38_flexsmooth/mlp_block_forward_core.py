@@ -8,11 +8,82 @@ import math
 import torch
 import torch.nn.functional as F
 
-from .mlp_mapping import transform_mlp_weights
+from .mlp_mapping import (
+    transform_mlp_weights as transform_linear_weights,
+    transform_norm_weight as transform_norm_weight_legacy_storage_dtype,
+    validate_scale,
+)
 
 EPS = 1e-30
 FP32_EQUIVALENCE_NRMSE_TOLERANCE = 5e-5
 PROXY = "MXFP4"
+
+
+def transform_norm_weight(weight: torch.Tensor, c_scale: torch.Tensor) -> torch.Tensor:
+    """Transform Qwen3.5's gamma-1 RMSNorm parameter without BF16 cancellation.
+
+    Qwen3.5 stores ``gamma - 1`` but evaluates ``1 + weight.float()`` in FP32.
+    After C compensation, the transformed offset can be close to -1. Keeping
+    that offset in BF16 quantizes the *small effective gamma* very coarsely.
+    Compute the compensation in FP32 and retain the transformed offset in FP32;
+    the RMSNorm forward casts its output back to the activation dtype.
+    """
+    scale = validate_scale(c_scale, weight.numel(), name="C scale").to(
+        device=weight.device, dtype=torch.float32
+    )
+    transformed = (1.0 + weight.float()) / scale - 1.0
+    if not torch.isfinite(transformed).all():
+        raise ValueError("C Norm compensation produced nonfinite values")
+    return transformed.contiguous()
+
+
+def norm_gamma_precision_diagnostics(
+    weight: torch.Tensor, c_scale: torch.Tensor
+) -> dict:
+    """Quantify effective-gamma error from the legacy BF16 gamma-1 representation."""
+    scale_fp32 = validate_scale(c_scale, weight.numel(), name="C scale").to(
+        device=weight.device, dtype=torch.float32
+    )
+    target_gamma = (1.0 + weight.float()) / scale_fp32
+
+    legacy_offset = transform_norm_weight_legacy_storage_dtype(weight, c_scale)
+    legacy_gamma = 1.0 + legacy_offset.float()
+    legacy_delta = legacy_gamma - target_gamma
+    legacy_relative = legacy_delta.abs() / target_gamma.abs().clamp_min(1e-12)
+
+    corrected_offset = transform_norm_weight(weight, c_scale)
+    corrected_gamma = 1.0 + corrected_offset.float()
+    corrected_delta = corrected_gamma - target_gamma
+
+    return {
+        "channels": int(weight.numel()),
+        "weight_dtype": str(weight.dtype),
+        "scale_dtype": str(c_scale.dtype),
+        "target_gamma_min": float(target_gamma.min().item()),
+        "target_gamma_max": float(target_gamma.max().item()),
+        "legacy_gamma_nrmse": float(
+            torch.sqrt(legacy_delta.square().sum() / target_gamma.square().sum().clamp_min(1e-30)).item()
+        ),
+        "legacy_gamma_max_abs": float(legacy_delta.abs().max().item()),
+        "legacy_gamma_p99_relative_error": float(torch.quantile(legacy_relative, 0.99).item()),
+        "legacy_channels_rel_error_gt_1pct": int((legacy_relative > 0.01).sum().item()),
+        "legacy_channels_rel_error_gt_10pct": int((legacy_relative > 0.10).sum().item()),
+        "legacy_channels_zeroed": int((legacy_gamma == 0).sum().item()),
+        "corrected_gamma_nrmse": float(
+            torch.sqrt(corrected_delta.square().sum() / target_gamma.square().sum().clamp_min(1e-30)).item()
+        ),
+        "corrected_gamma_max_abs": float(corrected_delta.abs().max().item()),
+    }
+
+
+def transform_block_weights(weights, *, c_scale=None, d_scale=None, norm_weight=None):
+    transformed = transform_linear_weights(weights, c_scale=c_scale, d_scale=d_scale)
+    if norm_weight is not None:
+        transformed["norm_weight"] = (
+            norm_weight.detach().contiguous() if c_scale is None
+            else transform_norm_weight(norm_weight, c_scale)
+        )
+    return transformed
 
 
 @dataclass(frozen=True)
@@ -111,7 +182,7 @@ def build_variant_weights(
     counts: dict | None = None,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
     counts = {} if counts is None else counts
-    transformed = transform_mlp_weights(
+    transformed = transform_block_weights(
         base_weights, c_scale=c_scale, d_scale=d_scale, norm_weight=norm_weight
     )
     quantized = {}
@@ -192,6 +263,7 @@ def transform_equivalence(
     d_scale: torch.Tensor | None,
     *,
     dtype: torch.dtype | None = None,
+    legacy_norm: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return baseline and transformed unquantized outputs for equivalence tests."""
     if dtype is None:
@@ -199,11 +271,15 @@ def transform_equivalence(
     x = pre_norm_input.to(dtype)
     weights = {k: v.to(dtype) for k, v in base_weights.items()}
     norm_w = norm_weight.to(dtype)
-    c = None if c_scale is None else c_scale.to(dtype)
-    d = None if d_scale is None else d_scale.to(dtype)
+    # Preserve the selected Search scale for FP32 Norm compensation. The
+    # linear-weight path still casts its scale to the weight storage dtype.
+    c = c_scale
+    d = d_scale
     baseline_norm = norm_forward_with_weight(norm_module, x, norm_w)
     baseline = mlp_forward_with_weights(mlp_module, baseline_norm, weights)
-    transformed = transform_mlp_weights(weights, c_scale=c, d_scale=d, norm_weight=norm_w)
+    transformed = transform_block_weights(weights, c_scale=c, d_scale=d, norm_weight=norm_w)
+    if legacy_norm and c is not None:
+        transformed["norm_weight"] = transform_norm_weight_legacy_storage_dtype(norm_w, c)
     transformed_norm = norm_forward_with_weight(norm_module, x, transformed.get("norm_weight", norm_w))
     output = mlp_forward_with_weights(mlp_module, transformed_norm, transformed)
     return baseline, output
