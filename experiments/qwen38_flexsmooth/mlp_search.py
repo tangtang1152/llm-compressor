@@ -96,14 +96,17 @@ def _load_layer(capture_dir: Path, manifest: dict, layer: int):
     for key, expected in packet["hashes"].items():
         if tensor_hash(packet[key]) != expected:
             raise ValueError(f"Corrupt MLP Capture tensor {key}: {path}")
-    if packet["calibration_c"].shape[0] != manifest["selection"]["budget"]:
-        raise ValueError(f"Layer {layer}: C Calibration row count differs from selection")
-    if packet["calibration_d"].shape[0] != manifest["selection"]["budget"]:
-        raise ValueError(f"Layer {layer}: D Calibration row count differs from selection")
-    if packet["calibration_c"].dtype != torch.bfloat16 or packet["calibration_d"].dtype != torch.bfloat16:
-        raise ValueError(f"Layer {layer}: Search Calibration activations must be BF16")
-    if not torch.isfinite(packet["calibration_c"]).all() or not torch.isfinite(packet["calibration_d"]).all():
-        raise ValueError(f"Layer {layer}: Search Calibration activations contain nonfinite values")
+    mapping_types = set(manifest.get("mapping_types", ("C", "D")))
+    if "C" in mapping_types:
+        if packet["calibration_c"].shape[0] != manifest["selection"]["budget"]:
+            raise ValueError(f"Layer {layer}: C Calibration row count differs from selection")
+        if packet["calibration_c"].dtype != torch.bfloat16 or not torch.isfinite(packet["calibration_c"]).all():
+            raise ValueError(f"Layer {layer}: C Search Calibration activations must be finite BF16")
+    if "D" in mapping_types:
+        if packet["calibration_d"].shape[0] != manifest["selection"]["budget"]:
+            raise ValueError(f"Layer {layer}: D Calibration row count differs from selection")
+        if packet["calibration_d"].dtype != torch.bfloat16 or not torch.isfinite(packet["calibration_d"]).all():
+            raise ValueError(f"Layer {layer}: D Search Calibration activations must be finite BF16")
     return packet
 
 
@@ -184,6 +187,9 @@ def initialize_search(
     sources = _search_source_hashes()
     if not mappings or len(set(mappings)) != len(mappings) or any(x not in ("C", "D") for x in mappings):
         raise ValueError("Mappings must be a nonempty, distinct subset of C and D")
+    capture_mappings = set(capture.get("mapping_types", ("C", "D")))
+    if not set(mappings).issubset(capture_mappings):
+        raise ValueError(f"Search mappings {mappings} are not present in Capture {sorted(capture_mappings)}")
     if min(batch, rows, cache_mib) < 1:
         raise ValueError("batch, rows and cache_mib must be positive")
     config = dict(
@@ -363,6 +369,10 @@ def aggregate_search(capture_dir: Path, search_dir: Path, output: Path | None = 
         model_path=capture["model_path"],
         model_sha256=capture["model_sha256"],
         model_files=capture["model_files"],
+        layer_weight_hashes={
+            str(layer): capture["layer_records"][str(layer)]["weight_hashes"]
+            for layer in sorted(int(x) for x in capture["layer_records"])
+        },
         config=run_manifest["config"],
         sources=run_manifest["sources"],
         groups=groups,

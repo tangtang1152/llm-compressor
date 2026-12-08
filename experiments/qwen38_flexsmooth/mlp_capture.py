@@ -29,6 +29,7 @@ from .mlp_sampling import (
     task_balanced_selection,
     write_task_map_template,
 )
+from .mlp_fixed_positions import fixed_position_selection
 from .mlp_experiment_split import (
     build_sample_rows,
     validate_validation_repartition,
@@ -36,7 +37,7 @@ from .mlp_experiment_split import (
 
 
 def _source_hashes() -> dict[str, str]:
-    from . import mlp_capture, mlp_mapping, mlp_storage, mlp_sampling, mlp_experiment_split, offload, storage, validation_prefix
+    from . import mlp_capture, mlp_mapping, mlp_storage, mlp_sampling, mlp_experiment_split, offload, storage, validation_prefix, mlp_fixed_positions
     from experiments.flexsmooth_proxy import capture as proxy_capture, offload as proxy_offload
     from llmcompressor.modifiers.transform.flex_smooth import qwen35 as qwen35_mapping
     from llmcompressor.modifiers.transform.flex_smooth import mappings as flex_mappings
@@ -45,6 +46,7 @@ def _source_hashes() -> dict[str, str]:
         "mlp_mapping.py": Path(mlp_mapping.__file__),
         "mlp_storage.py": Path(mlp_storage.__file__),
         "mlp_sampling.py": Path(mlp_sampling.__file__),
+        "mlp_fixed_positions.py": Path(mlp_fixed_positions.__file__),
         "mlp_experiment_split.py": Path(mlp_experiment_split.__file__),
         "offload.py": Path(offload.__file__),
         "storage.py": Path(storage.__file__),
@@ -155,7 +157,10 @@ def _sample_file(root: Path, split: str, layer: int, sample_index: int) -> Path:
     return root / "samples" / split / f"layer-{layer:02d}" / f"sample-{sample_index:03d}.pt"
 
 
-def _sample_packet_valid(path: Path, split: str, layer: int, sample_index: int, sample_id: str, source_hash: str) -> bool:
+def _sample_packet_valid(
+    path: Path, split: str, layer: int, sample_index: int, sample_id: str,
+    source_hash: str, mapping_types: tuple[str, ...] = ("C", "D"),
+) -> bool:
     if not path.is_file():
         return False
     packet = torch.load(path, map_location="cpu", weights_only=True)
@@ -168,7 +173,9 @@ def _sample_packet_valid(path: Path, split: str, layer: int, sample_index: int, 
         or packet.get("source_hash") != source_hash
     ):
         raise ValueError(f"Incompatible MLP sample checkpoint: {path}")
-    required = {"c", "d"} if split == "calibration" else {"pre_norm"}
+    if split == "calibration" and tuple(packet.get("mapping_types", ("C", "D"))) != tuple(mapping_types):
+        raise ValueError(f"MLP sample packet mapping set differs: {path}")
+    required = ({"c"} | ({"d"} if "D" in mapping_types else set())) if split == "calibration" else {"pre_norm"}
     if not required.issubset(packet):
         raise ValueError(f"Incomplete MLP sample packet: {path}")
     for key, expected in packet.get("hashes", {}).items():
@@ -248,34 +255,98 @@ def capture_mlp(
     seed: int = 42,
     experiment_split: Path | None = None,
     max_seq_len: int | None = None,
+    model_path: Path | None = None,
+    mapping_types: tuple[str, ...] = ("C", "D"),
+    fixed_position_manifest: Path | None = None,
 ):
     from .offload import QwenSequentialRunner
 
     if max_seq_len is not None and (max_seq_len < 1 or validation_cap is not None):
         raise ValueError("max_seq_len must be positive and used without validation_cap")
+    if not mapping_types or len(set(mapping_types)) != len(mapping_types) or any(x not in ("C", "D") for x in mapping_types):
+        raise ValueError("mapping_types must be a nonempty distinct subset of C and D")
 
-    p0_calibration_cache = Path(p0_calibration_cache)
-    p0_validation_cache = Path(p0_validation_cache)
     dataset_dir, output = Path(dataset_dir), Path(output)
-    cal_cache = read_json(p0_calibration_cache)
-    val_cache = read_json(p0_validation_cache)
-    for label, cache in (("Calibration", cal_cache), ("Validation", val_cache)):
-        if cache.get("schema") != 2 or cache.get("kind") != "real":
-            raise ValueError(f"{label}: expected the real P0 schema-2 capture")
-        if cache.get("experiment_manifest", {}).get("experiment") != "qwen38-flexsmooth":
-            raise ValueError(f"{label}: not a Qwen3.8 FlexSmooth capture")
-    if cal_cache.get("model_sha256") != val_cache.get("model_sha256"):
-        raise ValueError("P0 Calibration and Validation captures use different models")
-    if cal_cache.get("model_files") != val_cache.get("model_files"):
-        raise ValueError("P0 Calibration and Validation model files differ")
-    model_path = Path(cal_cache["model_path"])
-    if checkpoint_hashes(model_path) != cal_cache["model_files"]:
-        raise ValueError("BF16 model checkpoint changed since P0 Capture")
+    direct_dataset = p0_calibration_cache is None and p0_validation_cache is None
+    if direct_dataset:
+        if model_path is None:
+            raise ValueError("Direct prepared-dataset Capture requires --model-path")
+        model_path = Path(model_path)
+        model_files = checkpoint_hashes(model_path)
+        model_sha256 = object_hash(model_files)
+        from .storage import prepared_splits
+        (cal_rows, val_rows), dataset_hashes = prepared_splits(
+            dataset_dir, ("calibration", "validation"), include_masks=True
+        )
+        def source_samples(rows):
+            return [
+                {"sample_id": row[0], "token_sha256": row[1], "length": len(row[2])}
+                for row in rows
+            ]
+        base = {
+            "model_path": str(model_path),
+            "model_sha256": model_sha256,
+            "model_files": model_files,
+            "dataset_hashes": dataset_hashes,
+        }
+        # In-memory prepared-dataset identity descriptors; no synthetic P0 capture is created.
+        cal_cache = {**base, "samples": {"calibration": source_samples(cal_rows)}}
+        val_cache = {**base, "samples": {"validation": source_samples(val_rows)}}
+        p0_calibration_sha = None
+        p0_validation_sha = None
+    else:
+        if p0_calibration_cache is None or p0_validation_cache is None:
+            raise ValueError("Provide both P0 caches, or provide neither and use --model-path")
+        p0_calibration_cache = Path(p0_calibration_cache)
+        p0_validation_cache = Path(p0_validation_cache)
+        cal_cache = read_json(p0_calibration_cache)
+        val_cache = read_json(p0_validation_cache)
+        for label, cache in (("Calibration", cal_cache), ("Validation", val_cache)):
+            if cache.get("schema") != 2 or cache.get("kind") != "real":
+                raise ValueError(f"{label}: expected the real P0 schema-2 capture")
+            if cache.get("experiment_manifest", {}).get("experiment") != "qwen38-flexsmooth":
+                raise ValueError(f"{label}: not a Qwen3.8 FlexSmooth capture")
+        if cal_cache.get("model_sha256") != val_cache.get("model_sha256"):
+            raise ValueError("P0 Calibration and Validation captures use different models")
+        if cal_cache.get("model_files") != val_cache.get("model_files"):
+            raise ValueError("P0 Calibration and Validation model files differ")
+        if model_path is not None and Path(model_path).resolve() != Path(cal_cache["model_path"]).resolve():
+            raise ValueError("--model-path differs from the model recorded in P0 Capture")
+        model_path = Path(cal_cache["model_path"])
+        if checkpoint_hashes(model_path) != cal_cache["model_files"]:
+            raise ValueError("BF16 model checkpoint changed since P0 Capture")
+        p0_calibration_sha = file_sha256(p0_calibration_cache)
+        p0_validation_sha = file_sha256(p0_validation_cache)
 
     calibration_records, calibration_sha = _ordered_calibration_records(dataset_dir, cal_cache)
     validation_records, validation_samples, validation_sha, validation_prefix, cap = _validation_records(
         dataset_dir, val_cache, max_seq_len if max_seq_len is not None else validation_cap
     )
+    fixed_position_payload = None
+    fixed_position_sha = None
+    if fixed_position_manifest is not None:
+        if not direct_dataset:
+            raise ValueError("Frozen token positions are supported only in direct prepared-dataset mode")
+        fixed_path = Path(fixed_position_manifest)
+        fixed_position_payload = read_json(fixed_path)
+        fixed_checksum = fixed_position_payload.pop("manifest_sha256", None)
+        if object_hash(fixed_position_payload) != fixed_checksum:
+            raise ValueError("Fixed-position manifest checksum mismatch")
+        fixed_position_payload["manifest_sha256"] = fixed_checksum
+        if fixed_position_payload.get("schema") != 1 or fixed_position_payload.get("kind") != "qwen38-c-scale-fixed-token-position-manifest":
+            raise ValueError("Unexpected fixed-position manifest schema/kind")
+        if fixed_position_payload.get("prepared_sha256") != dataset_hashes:
+            raise ValueError("Fixed-position manifest belongs to different normalized prepared splits")
+        if int(seed) != int(fixed_position_payload.get("seed", -1)):
+            raise ValueError("Capture seed differs from the frozen dataset seed")
+        if any(
+            int(fixed_position_payload["splits"][name]["medium_budget"]) != int(tokens)
+            for name in ("calibration", "validation")
+        ):
+            raise ValueError("Capture --tokens differs from the frozen Medium token budget")
+        fixed_position_sha = fixed_checksum
+    elif direct_dataset:
+        raise ValueError("Direct C scale-study Capture requires --fixed-position-manifest")
     calibration_prefix_samples = None
     if max_seq_len is not None:
         calibration_records, calibration_prefix_samples = _calibration_prefix(
@@ -325,12 +396,22 @@ def capture_mlp(
             row[key] for row in validation_source_samples
         ):
             raise ValueError(f"Calibration and Validation overlap on {key}")
-    selection, cal_samples, positions = task_balanced_selection(
-        calibration_source_samples, cal_categories, total_budget=tokens, seed=seed, split="calibration"
-    )
-    validation_selection, validation_samples, validation_positions = task_balanced_selection(
-        validation_source_samples, val_categories, total_budget=tokens, seed=seed, split="validation"
-    )
+    if fixed_position_payload is None:
+        selection, cal_samples, positions = task_balanced_selection(
+            calibration_source_samples, cal_categories, total_budget=tokens, seed=seed, split="calibration"
+        )
+        validation_selection, validation_samples, validation_positions = task_balanced_selection(
+            validation_source_samples, val_categories, total_budget=tokens, seed=seed, split="validation"
+        )
+    else:
+        selection, cal_samples, positions = fixed_position_selection(
+            calibration_source_samples, cal_categories,
+            fixed_position_payload["splits"]["calibration"], split="calibration",
+        )
+        validation_selection, validation_samples, validation_positions = fixed_position_selection(
+            validation_source_samples, val_categories,
+            fixed_position_payload["splits"]["validation"], split="validation",
+        )
     selection["source_samples_sha256"] = object_hash(calibration_source_samples)
     validation_selection["source_samples_sha256"] = object_hash(validation_source_samples)
     for plan in (selection, validation_selection):
@@ -353,8 +434,12 @@ def capture_mlp(
         "model_path": str(model_path.resolve()),
         "model_sha256": cal_cache["model_sha256"],
         "model_files": cal_cache["model_files"],
-        "p0_calibration_sha256": file_sha256(p0_calibration_cache),
-        "p0_validation_sha256": file_sha256(p0_validation_cache),
+        "capture_source": "prepared_dataset_direct" if direct_dataset else "p0_capture",
+        "p0_calibration_sha256": p0_calibration_sha,
+        "p0_validation_sha256": p0_validation_sha,
+        "mapping_types": list(mapping_types),
+        "fixed_position_manifest_sha256": fixed_position_sha,
+        "fixed_position_manifest_path": str(Path(fixed_position_manifest).resolve()) if fixed_position_manifest is not None else None,
         "dataset_hashes": {"calibration": calibration_sha, "validation": validation_sha},
         "selection": selection,
         "validation_selection": validation_selection,
@@ -428,7 +513,10 @@ def capture_mlp(
                     if not path.is_file() or file_sha256(path) != expected_sha:
                         valid = False
                         break
-                    if not _sample_packet_valid(path, split, mapping.layer, sample_index, sample_id, source_hashes["mlp_capture.py"]):
+                    if not _sample_packet_valid(
+                        path, split, mapping.layer, sample_index, sample_id,
+                        source_hashes["mlp_capture.py"], mapping_types,
+                    ):
                         valid = False
                         break
                 if valid:
@@ -474,6 +562,25 @@ def capture_mlp(
                         calls[(layer, "up")] = calls.get((layer, "up"), 0) + 1
                         if "c" not in current[layer] or not torch.equal(current[layer]["c"], observed):
                             raise ValueError(f"Layer {layer}: gate_proj/up_proj inputs are not identical")
+                        if "D" not in mapping_types:
+                            c_value = current[layer]["c"]
+                            packet = {
+                                "schema": 1,
+                                "split": split,
+                                "layer": layer,
+                                "sample_index": sample_index,
+                                "sample_id": sample_id,
+                                "task_type": task_type,
+                                "source_split": source_split,
+                                "source_length": len(ids),
+                                "selected_positions": local,
+                                "source_hash": source_hashes["mlp_capture.py"],
+                                "mapping_types": list(mapping_types),
+                                "c": c_value,
+                                "hashes": {"c": tensor_hash(c_value)},
+                            }
+                            atomic_torch_save(_sample_file(output, split, layer, sample_index), packet)
+                            current[layer].clear()
 
                     def down_hook(module, args, kwargs, layer=layer, mapping=mapping):
                         value = args[0] if args else kwargs.get("input")
@@ -495,6 +602,7 @@ def capture_mlp(
                             "source_length": len(ids),
                             "selected_positions": local,
                             "source_hash": source_hashes["mlp_capture.py"],
+                            "mapping_types": list(mapping_types),
                             "c": c_value,
                             "d": d_value,
                             "hashes": {"c": tensor_hash(c_value), "d": tensor_hash(d_value)},
@@ -505,8 +613,9 @@ def capture_mlp(
                     handles.extend([
                         gate.register_forward_pre_hook(gate_hook, with_kwargs=True),
                         up.register_forward_pre_hook(up_hook, with_kwargs=True),
-                        down.register_forward_pre_hook(down_hook, with_kwargs=True),
                     ])
+                    if "D" in mapping_types:
+                        handles.append(down.register_forward_pre_hook(down_hook, with_kwargs=True))
                 else:
                     norm = model.get_submodule(mapping.norm_path)
 
@@ -539,7 +648,9 @@ def capture_mlp(
                 for handle in handles:
                     handle.remove()
             for mapping in mappings:
-                expected_roles = ("gate", "up", "down") if split == "calibration" else ("pre_norm",)
+                expected_roles = (
+                    ("gate", "up", "down") if "D" in mapping_types else ("gate", "up")
+                ) if split == "calibration" else ("pre_norm",)
                 for role in expected_roles:
                     if calls.get((mapping.layer, role), 0) != 1:
                         raise ValueError(
@@ -579,7 +690,8 @@ def capture_mlp(
         for sample_index, sample in enumerate(cal_samples):
             packet = torch.load(_sample_file(output, "calibration", mapping.layer, sample_index), map_location="cpu", weights_only=True)
             c_chunks.append(packet["c"])
-            d_chunks.append(packet["d"])
+            if "D" in mapping_types:
+                d_chunks.append(packet["d"])
         for sample_index, sample in enumerate(validation_samples):
             packet = torch.load(_sample_file(output, "validation", mapping.layer, sample_index), map_location="cpu", weights_only=True)
             pre = packet["pre_norm"]
@@ -588,48 +700,49 @@ def capture_mlp(
             if packet.get("task_type") != sample["task_type"] or packet.get("selected_positions") != sample["selected_positions"]:
                 raise ValueError(f"Layer {mapping.layer}: Validation sample selection metadata mismatch")
             val_chunks.append(pre)
-            val_sample_manifest.append(dict(
-                sample_id=sample["sample_id"], token_sha256=sample["token_sha256"],
-                offset=offset, length=int(sample["length"]), task_type=sample["task_type"],
-                source_length=int(sample["source_length"]), selected_positions=sample["selected_positions"],
-            ))
+            if int(sample["offset"]) != offset:
+                raise ValueError(f"Layer {mapping.layer}: Validation selected-row offsets are not contiguous")
+            val_sample_manifest.append(dict(sample))
             offset += int(sample["length"])
         cal_c = torch.cat(c_chunks, dim=0).contiguous()
-        cal_d = torch.cat(d_chunks, dim=0).contiguous()
+        cal_d = torch.cat(d_chunks, dim=0).contiguous() if "D" in mapping_types else None
         val_pre = torch.cat(val_chunks, dim=0).contiguous()
-        if cal_c.dtype != torch.bfloat16 or cal_d.dtype != torch.bfloat16:
-            raise ValueError(f"Layer {mapping.layer}: Calibration C/D activations must be BF16")
-        if not torch.isfinite(cal_c).all() or not torch.isfinite(cal_d).all() or not torch.isfinite(val_pre).all():
+        if cal_c.dtype != torch.bfloat16 or (cal_d is not None and cal_d.dtype != torch.bfloat16):
+            raise ValueError(f"Layer {mapping.layer}: Calibration activations must be BF16")
+        if not torch.isfinite(cal_c).all() or (cal_d is not None and not torch.isfinite(cal_d).all()) or not torch.isfinite(val_pre).all():
             raise ValueError(f"Layer {mapping.layer}: nonfinite captured MLP activations")
         cal_rows = selection["budget"]
         if val_pre.shape != (validation_selection["budget"], mapping.hidden_size):
             raise ValueError(f"Layer {mapping.layer}: Validation shape differs from the selected row budget")
         if cal_c.shape != (cal_rows, mapping.hidden_size):
             raise ValueError(f"Layer {mapping.layer}: C rows {tuple(cal_c.shape)} != ({cal_rows}, {mapping.hidden_size})")
-        if cal_d.shape != (cal_rows, mapping.intermediate_size):
+        if cal_d is not None and cal_d.shape != (cal_rows, mapping.intermediate_size):
             raise ValueError(f"Layer {mapping.layer}: D rows {tuple(cal_d.shape)} != ({cal_rows}, {mapping.intermediate_size})")
         payload = {
             "schema": 1,
             "kind": "qwen38-mlp-cd-layer-capture",
             "mapping": mapping.metadata(),
+            "mapping_types": list(mapping_types),
             "weight_hashes": weight_hashes[mapping.key],
             "calibration_c": cal_c,
-            "calibration_d": cal_d,
             "validation_pre_norm": val_pre,
             "calibration_samples": cal_samples,
             "validation_samples": val_sample_manifest,
             "hashes": {
                 "calibration_c": tensor_hash(cal_c),
-                "calibration_d": tensor_hash(cal_d),
                 "validation_pre_norm": tensor_hash(val_pre),
             },
         }
+        if cal_d is not None:
+            payload["calibration_d"] = cal_d
+            payload["hashes"]["calibration_d"] = tensor_hash(cal_d)
         target = output / "layers" / f"layer-{mapping.layer:02d}.pt"
         atomic_torch_save(target, payload)
         layer_records[str(mapping.layer)] = {
             "file": str(target.relative_to(output)),
             "sha256": file_sha256(target),
             "mapping": mapping.metadata(),
+            "mapping_types": list(mapping_types),
             "weight_hashes": weight_hashes[mapping.key],
             "hashes": payload["hashes"],
             "calibration_rows": len(cal_c),
@@ -648,8 +761,12 @@ def capture_mlp(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--p0-calibration-cache", type=Path, required=True)
-    parser.add_argument("--p0-validation-cache", type=Path, required=True)
+    parser.add_argument("--p0-calibration-cache", type=Path)
+    parser.add_argument("--p0-validation-cache", type=Path)
+    parser.add_argument("--model-path", type=Path, help="Direct prepared-dataset mode; does not require a P0 capture cache")
+    parser.add_argument("--mappings", nargs="+", choices=("C", "D"), default=("C", "D"))
+    parser.add_argument("--fixed-position-manifest", type=Path,
+                        help="Frozen per-window exact token positions for the C scale study")
     parser.add_argument("--dataset-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="npu:0")
@@ -667,6 +784,12 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--keep-samples", action="store_true")
     args = parser.parse_args()
+    if (args.p0_calibration_cache is None) != (args.p0_validation_cache is None):
+        parser.error("provide both P0 cache paths, or neither")
+    if args.p0_calibration_cache is None and args.model_path is None:
+        parser.error("direct prepared-dataset mode requires --model-path")
+    if args.p0_calibration_cache is not None and args.model_path is not None:
+        parser.error("do not combine --model-path with P0 cache paths")
     if args.tokens < 4 or args.tokens % 4 or (args.validation_cap is not None and args.validation_cap < 1):
         parser.error("tokens must be positive and divisible by four; validation-cap must be positive when supplied")
     if args.device_map == "auto_offload" and args.offload_dir is None:
@@ -697,6 +820,9 @@ def main():
         experiment_split=args.experiment_split,
         resume=args.resume,
         keep_samples=args.keep_samples,
+        model_path=args.model_path,
+        mapping_types=tuple(args.mappings),
+        fixed_position_manifest=args.fixed_position_manifest,
     )
 
 

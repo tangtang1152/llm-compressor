@@ -49,15 +49,39 @@ def _clean(value):
     return value
 
 
-def _load_search(search_path: Path, capture_sha: str):
+def _load_search(
+    search_path: Path, capture_sha: str, capture: dict | None = None,
+    *, allow_cross_capture: bool = False,
+):
     result = torch.load(search_path, map_location="cpu", weights_only=True)
     if result.get("schema") != 1 or result.get("kind") != "qwen38-mlp-cd-search-results":
         raise ValueError("Expected aggregated MLP C/D Search results")
-    if result.get("capture_sha256") != capture_sha or not result.get("complete"):
-        raise ValueError("MLP Search is incomplete or belongs to another Capture")
+    if not result.get("complete"):
+        raise ValueError("MLP Search is incomplete")
+    if result.get("capture_sha256") != capture_sha:
+        if not allow_cross_capture or capture is None:
+            raise ValueError("MLP Search/Capture manifest mismatch; cross-capture validation was not enabled")
+        if (
+            result.get("model_sha256") != capture.get("model_sha256")
+            or result.get("model_files") != capture.get("model_files")
+            or Path(result.get("model_path", "")).resolve() != Path(capture.get("model_path", "")).resolve()
+        ):
+            raise ValueError("Cross-capture validation requires the exact same BF16 model checkpoint")
+        if set(capture.get("mapping_types", ())) != {"C"} or set(result.get("config", {}).get("mappings", ())) != {"C"}:
+            raise ValueError("Cross-capture validation is restricted to C-only captures and Search results")
+        capture_layers = sorted(int(x) for x in capture.get("layer_records", {}))
+        search_hashes = result.get("layer_weight_hashes", {})
+        if sorted(int(x) for x in search_hashes) != capture_layers:
+            raise ValueError("Cross-capture Search/Capture layer sets differ")
+        for layer in capture_layers:
+            if search_hashes[str(layer)] != capture["layer_records"][str(layer)].get("weight_hashes"):
+                raise ValueError(f"Cross-capture layer {layer} has different source weights")
+            key = task_key("C", layer)
+            if key not in result.get("groups", {}):
+                raise ValueError(f"Cross-capture Search is missing {key}")
     from .mlp_search import _search_source_hashes
     if result.get("sources") != _search_source_hashes():
-        raise ValueError("MLP Search source fingerprint changed since Search")
+        raise ValueError("Search source fingerprint changed since Search")
     return result, file_sha256(search_path)
 
 
@@ -168,10 +192,18 @@ def evaluate_layer(
         "up_weight": base_weights_device["up_weight"].detach().cpu().contiguous(),
         "down_weight": base_weights_device["down_weight"].detach().cpu().contiguous(),
     }
+    search_mappings = tuple(search["config"]["mappings"])
+    if "C" not in search_mappings:
+        raise ValueError("This Block Forward implementation requires C Search scales")
     c_scales = {objective: _scale(search, "C", layer, objective) for objective in ("W-only", "W+A")}
-    d_scales = {objective: _scale(search, "D", layer, objective) for objective in ("W-only", "W+A")}
+    d_scales = (
+        {objective: _scale(search, "D", layer, objective) for objective in ("W-only", "W+A")}
+        if "D" in search_mappings else {}
+    )
 
     modes = build_modes()
+    if "D" not in search_mappings:
+        modes = tuple(mode for mode in modes if mode.d_objective is None)
     variants = {}
     build_counts = {"weight_qdq": 0}
     for mode in modes:
@@ -228,7 +260,17 @@ def evaluate_layer(
         pre_norm = validation.narrow(0, int(sample["offset"]), length).to(device).contiguous()
         reference_norm = norm(pre_norm)
         reference = mlp.forward(reference_norm)
-        doc_result = {"sample_id": sample["sample_id"], "task_type": sample.get("task_type", "unknown"), "source_split": sample.get("source_split", "validation"), "tokens": length, "results": {}}
+        doc_result = {
+            "sample_id": sample["sample_id"],
+            "parent_document_id": sample.get("parent_document_id", sample["sample_id"]),
+            "window_index": sample.get("window_index", 0),
+            "window_start": sample.get("window_start", 0),
+            "window_end": sample.get("window_end", sample.get("source_length", length)),
+            "task_type": sample.get("task_type", "unknown"),
+            "source_split": sample.get("source_split", "validation"),
+            "tokens": length,
+            "results": {},
+        }
 
         for mode in modes:
             qweights, qnorm = variants[mode.key]
@@ -332,7 +374,7 @@ def evaluate_layer(
         for key, values in fp32_by_mode.items()
     ]
     search_diagnostics = []
-    for mapping_type in ("C", "D"):
+    for mapping_type in search["config"]["mappings"]:
         for objective in ("W-only", "W+A"):
             run = search["groups"][task_key(mapping_type, layer)]["runs"][objective]
             search_diagnostics.append({
@@ -423,19 +465,19 @@ def _write_report(output: Path, results: list[dict], capture: dict, search: dict
             for mode, metric in document.get("results", {}).items():
                 item = task_aggregate.setdefault((task_type, mode), {
                     "squared_error_sum": 0.0, "reference_energy": 0.0,
-                    "tokens_sum": 0, "documents": 0, "layers": set(),
+                    "tokens_sum": 0, "document_ids": set(), "layers": set(),
                 })
                 item["squared_error_sum"] += float(metric["squared_error_sum"])
                 item["reference_energy"] += float(metric["reference_energy"])
                 item["tokens_sum"] += int(document["tokens"])
-                item["documents"] += 1
+                item["document_ids"].add(str(document.get("parent_document_id", document["sample_id"])))
                 item["layers"].add(int(result["layer"]))
     task_rows = []
     for (task_type, mode), item in sorted(task_aggregate.items()):
         nmse = item["squared_error_sum"] / (item["reference_energy"] + EPS)
         task_rows.append({
             "task_type": task_type, "mode": mode,
-            "layers": len(item["layers"]), "documents": item["documents"],
+            "layers": len(item["layers"]), "documents": len(item["document_ids"]),
             "tokens_per_layer": item["tokens_sum"] / max(1, len(item["layers"])),
             "pooled_nrmse": math.sqrt(nmse), "pooled_nmse": nmse,
             "squared_error_sum": item["squared_error_sum"],
@@ -478,7 +520,7 @@ def _write_report(output: Path, results: list[dict], capture: dict, search: dict
         f"Validation sampling policy: {capture.get('validation_selection', {}).get('policy', 'legacy full-prefix')}",
         "",
         "Activation QDQ is applied for all modes, including Search W-only labels.",
-        "C+D rows pair independently searched C and D objectives; cross-pairs are retained.",
+        f"Search mappings: {search['config']['mappings']}.",
         "",
         "|Mode|Layers|Pooled NRMSE|Mean layer NRMSE|Mean ΔNRMSE vs NoSmooth|Improved layers|",
         "|---|---:|---:|---:|---:|---:|",
@@ -504,11 +546,14 @@ def _write_report(output: Path, results: list[dict], capture: dict, search: dict
 
 
 def initialize_block_forward(
-    capture_dir: Path, search_path: Path, output: Path, *, cap: int | None = None, fp32_samples: int = 2
+    capture_dir: Path, search_path: Path, output: Path, *, cap: int | None = None,
+    fp32_samples: int = 2, allow_cross_capture: bool = False,
 ) -> dict:
     """Freeze shared Block Forward identity before disjoint NPU layer workers."""
     capture, capture_sha = _load_capture(Path(capture_dir))
-    search, search_sha = _load_search(Path(search_path), capture_sha)
+    search, search_sha = _load_search(
+        Path(search_path), capture_sha, capture, allow_cross_capture=allow_cross_capture
+    )
     cap = int(capture["validation_cap"] if cap is None else cap)
     if cap < 1 or cap > capture["validation_cap"]:
         raise ValueError("Block Forward cap must be within the captured Validation prefix")
@@ -523,6 +568,7 @@ def initialize_block_forward(
     config = {
         "capture_sha256": capture_sha,
         "search_sha256": search_sha,
+        "allow_cross_capture": bool(allow_cross_capture),
         "layers": sorted(int(x) for x in capture["layer_records"]),
         "cap": cap,
         "fp32_samples": fp32_samples,
@@ -556,11 +602,14 @@ def run_block_forward(
     fp32_samples: int = 2,
     resume: bool = False,
     aggregate_after: bool = True,
+    allow_cross_capture: bool = False,
 ):
     from experiments.flexsmooth_proxy.core import qdq
 
     capture, capture_sha = _load_capture(Path(capture_dir))
-    search, search_sha = _load_search(Path(search_path), capture_sha)
+    search, search_sha = _load_search(
+        Path(search_path), capture_sha, capture, allow_cross_capture=allow_cross_capture
+    )
     if checkpoint_hashes(capture["model_path"]) != capture["model_files"]:
         raise ValueError("BF16 model checkpoint changed since MLP Capture")
     chosen = sorted(int(x) for x in capture["layer_records"]) if layers is None else list(layers)
@@ -584,7 +633,8 @@ def run_block_forward(
     output = Path(output)
     manifest_preexisting = (output / "block_manifest.json").is_file()
     initialized = initialize_block_forward(
-        Path(capture_dir), Path(search_path), output, cap=cap, fp32_samples=fp32_samples
+        Path(capture_dir), Path(search_path), output, cap=cap,
+        fp32_samples=fp32_samples, allow_cross_capture=allow_cross_capture,
     )
     if manifest_preexisting and not resume:
         raise FileExistsError("Existing Block Forward run requires --resume")
@@ -649,12 +699,15 @@ def run_block_forward(
 def aggregate_block_forward(
     capture_dir: Path, search_path: Path, output: Path, *, allow_partial: bool = False
 ):
-    capture, capture_sha = _load_capture(Path(capture_dir))
-    search, search_sha = _load_search(Path(search_path), capture_sha)
     output = Path(output)
     manifest_path = output / "block_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     config = manifest["config"]
+    capture, capture_sha = _load_capture(Path(capture_dir))
+    search, search_sha = _load_search(
+        Path(search_path), capture_sha, capture,
+        allow_cross_capture=bool(config.get("allow_cross_capture", False)),
+    )
     if config.get("capture_sha256") != capture_sha or config.get("search_sha256") != search_sha:
         raise ValueError("Block Forward aggregation inputs differ from the frozen manifest")
     results = []
@@ -698,17 +751,23 @@ def main():
     parser.add_argument("--no-aggregate", action="store_true", help="Skip summary aggregation; use for parallel layer workers")
     parser.add_argument("--aggregate-only", action="store_true", help="Aggregate all completed layer checkpoints")
     parser.add_argument("--init-only", action="store_true", help="Freeze shared manifest before parallel workers")
+    parser.add_argument("--allow-cross-capture", action="store_true",
+                        help="Allow Search scales from another calibration capture only when model/layer weights match exactly")
     args = parser.parse_args()
     if args.aggregate_only:
         aggregate_block_forward(args.capture, args.search, args.output, allow_partial=False)
     elif args.init_only:
-        initialize_block_forward(args.capture, args.search, args.output, cap=args.cap, fp32_samples=args.fp32_samples)
+        initialize_block_forward(
+            args.capture, args.search, args.output, cap=args.cap,
+            fp32_samples=args.fp32_samples, allow_cross_capture=args.allow_cross_capture,
+        )
     else:
         run_block_forward(
             args.capture, args.search, args.output,
             device=args.device, layers=args.layers, cap=args.cap,
             fp32_samples=args.fp32_samples, resume=args.resume,
             aggregate_after=not args.no_aggregate,
+            allow_cross_capture=args.allow_cross_capture,
         )
 
 
