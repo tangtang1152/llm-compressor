@@ -193,17 +193,10 @@ def evaluate_layer(
         "down_weight": base_weights_device["down_weight"].detach().cpu().contiguous(),
     }
     search_mappings = tuple(search["config"]["mappings"])
-    if "C" not in search_mappings:
-        raise ValueError("This Block Forward implementation requires C Search scales")
-    c_scales = {objective: _scale(search, "C", layer, objective) for objective in ("W-only", "W+A")}
-    d_scales = (
-        {objective: _scale(search, "D", layer, objective) for objective in ("W-only", "W+A")}
-        if "D" in search_mappings else {}
-    )
-
-    modes = build_modes()
-    if "D" not in search_mappings:
-        modes = tuple(mode for mode in modes if mode.d_objective is None)
+    c_scales = {obj: _scale(search, "C", layer, obj) for obj in ("W-only", "W+A")} if "C" in search_mappings else {}
+    d_scales = {obj: _scale(search, "D", layer, obj) for obj in ("W-only", "W+A")} if "D" in search_mappings else {}
+    modes = tuple(mode for mode in build_modes()
+                  if (not mode.c_objective or c_scales) and (not mode.d_objective or d_scales))
     variants = {}
     build_counts = {"weight_qdq": 0}
     for mode in modes:
@@ -236,11 +229,11 @@ def evaluate_layer(
     # the contribution of gamma-1 storage quantization without duplicating all
     # six C-containing C+D variants.
     bf16_legacy_equivalence = {
-        key: MetricAccumulator() for key in ("C/W-only", "C/W+A")
+        key: MetricAccumulator() for key in ("C/W-only", "C/W+A") if c_scales
     }
     norm_gamma_precision = [
         {"objective": objective, **norm_gamma_precision_diagnostics(norm_weight_cpu, c_scales[objective])}
-        for objective in ("W-only", "W+A")
+        for objective in c_scales
     ]
     documents = []
     counters = dict(weight_qdq=build_counts["weight_qdq"], activation_qdq=0)

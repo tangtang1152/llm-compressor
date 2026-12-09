@@ -29,7 +29,7 @@ from .mlp_sampling import (
     task_balanced_selection,
     write_task_map_template,
 )
-from .mlp_fixed_positions import fixed_position_selection
+from .mlp_fixed_positions import fixed_position_selection, fixed_budget_payload
 from .mlp_experiment_split import (
     build_sample_rows,
     validate_validation_repartition,
@@ -175,7 +175,7 @@ def _sample_packet_valid(
         raise ValueError(f"Incompatible MLP sample checkpoint: {path}")
     if split == "calibration" and tuple(packet.get("mapping_types", ("C", "D"))) != tuple(mapping_types):
         raise ValueError(f"MLP sample packet mapping set differs: {path}")
-    required = ({"c"} | ({"d"} if "D" in mapping_types else set())) if split == "calibration" else {"pre_norm"}
+    required = {key.lower() for key in mapping_types} if split == "calibration" else {"pre_norm"}
     if not required.issubset(packet):
         raise ValueError(f"Incomplete MLP sample packet: {path}")
     for key, expected in packet.get("hashes", {}).items():
@@ -247,6 +247,8 @@ def capture_mlp(
     offload_dir: Path | None = None,
     max_memory: str | None = None,
     tokens: int = 2048,
+    calibration_tokens: int | None = None,
+    validation_tokens: int | None = None,
     validation_cap: int | None = None,
     layers: list[int] | None = None,
     resume: bool = False,
@@ -322,6 +324,10 @@ def capture_mlp(
     validation_records, validation_samples, validation_sha, validation_prefix, cap = _validation_records(
         dataset_dir, val_cache, max_seq_len if max_seq_len is not None else validation_cap
     )
+    budgets = {"calibration": tokens if calibration_tokens is None else calibration_tokens,
+               "validation": tokens if validation_tokens is None else validation_tokens}
+    if any(n < 4 or n % 4 for n in budgets.values()):
+        raise ValueError("Split budgets must be positive multiples of four")
     fixed_position_payload = None
     fixed_position_sha = None
     if fixed_position_manifest is not None:
@@ -339,11 +345,6 @@ def capture_mlp(
             raise ValueError("Fixed-position manifest belongs to different normalized prepared splits")
         if int(seed) != int(fixed_position_payload.get("seed", -1)):
             raise ValueError("Capture seed differs from the frozen dataset seed")
-        if any(
-            int(fixed_position_payload["splits"][name]["medium_budget"]) != int(tokens)
-            for name in ("calibration", "validation")
-        ):
-            raise ValueError("Capture --tokens differs from the frozen Medium token budget")
         fixed_position_sha = fixed_checksum
     elif direct_dataset:
         raise ValueError("Direct C scale-study Capture requires --fixed-position-manifest")
@@ -398,19 +399,19 @@ def capture_mlp(
             raise ValueError(f"Calibration and Validation overlap on {key}")
     if fixed_position_payload is None:
         selection, cal_samples, positions = task_balanced_selection(
-            calibration_source_samples, cal_categories, total_budget=tokens, seed=seed, split="calibration"
+            calibration_source_samples, cal_categories, total_budget=budgets["calibration"], seed=seed, split="calibration"
         )
         validation_selection, validation_samples, validation_positions = task_balanced_selection(
-            validation_source_samples, val_categories, total_budget=tokens, seed=seed, split="validation"
+            validation_source_samples, val_categories, total_budget=budgets["validation"], seed=seed, split="validation"
         )
     else:
         selection, cal_samples, positions = fixed_position_selection(
             calibration_source_samples, cal_categories,
-            fixed_position_payload["splits"]["calibration"], split="calibration",
+            fixed_budget_payload(fixed_position_payload["splits"]["calibration"], budgets["calibration"]), split="calibration",
         )
         validation_selection, validation_samples, validation_positions = fixed_position_selection(
             validation_source_samples, val_categories,
-            fixed_position_payload["splits"]["validation"], split="validation",
+            fixed_budget_payload(fixed_position_payload["splits"]["validation"], budgets["validation"]), split="validation",
         )
     selection["source_samples_sha256"] = object_hash(calibration_source_samples)
     validation_selection["source_samples_sha256"] = object_hash(validation_source_samples)
@@ -587,9 +588,9 @@ def capture_mlp(
                         d_value = selected_rows(value)
                         calls[(layer, "down")] = calls.get((layer, "down"), 0) + 1
                         c_value = current[layer].get("c")
-                        if c_value is None:
+                        if "C" in mapping_types and c_value is None:
                             raise ValueError(f"Layer {layer}: missing C activation before down_proj")
-                        if c_value.shape[0] != d_value.shape[0]:
+                        if c_value is not None and c_value.shape[0] != d_value.shape[0]:
                             raise ValueError(f"Layer {layer}: C/D selected row counts differ")
                         packet = {
                             "schema": 1,
@@ -603,17 +604,18 @@ def capture_mlp(
                             "selected_positions": local,
                             "source_hash": source_hashes["mlp_capture.py"],
                             "mapping_types": list(mapping_types),
-                            "c": c_value,
                             "d": d_value,
-                            "hashes": {"c": tensor_hash(c_value), "d": tensor_hash(d_value)},
+                            "hashes": {"d": tensor_hash(d_value)},
                         }
+                        if c_value is not None:
+                            packet["c"] = c_value
+                            packet["hashes"]["c"] = tensor_hash(c_value)
                         atomic_torch_save(_sample_file(output, split, layer, sample_index), packet)
                         current[layer].clear()
 
-                    handles.extend([
-                        gate.register_forward_pre_hook(gate_hook, with_kwargs=True),
-                        up.register_forward_pre_hook(up_hook, with_kwargs=True),
-                    ])
+                    if "C" in mapping_types:
+                        handles.extend([gate.register_forward_pre_hook(gate_hook, with_kwargs=True),
+                                        up.register_forward_pre_hook(up_hook, with_kwargs=True)])
                     if "D" in mapping_types:
                         handles.append(down.register_forward_pre_hook(down_hook, with_kwargs=True))
                 else:
@@ -649,7 +651,7 @@ def capture_mlp(
                     handle.remove()
             for mapping in mappings:
                 expected_roles = (
-                    ("gate", "up", "down") if "D" in mapping_types else ("gate", "up")
+                    (("gate", "up") if "C" in mapping_types else ()) + (("down",) if "D" in mapping_types else ())
                 ) if split == "calibration" else ("pre_norm",)
                 for role in expected_roles:
                     if calls.get((mapping.layer, role), 0) != 1:
@@ -689,7 +691,8 @@ def capture_mlp(
         offset = 0
         for sample_index, sample in enumerate(cal_samples):
             packet = torch.load(_sample_file(output, "calibration", mapping.layer, sample_index), map_location="cpu", weights_only=True)
-            c_chunks.append(packet["c"])
+            if "C" in mapping_types:
+                c_chunks.append(packet["c"])
             if "D" in mapping_types:
                 d_chunks.append(packet["d"])
         for sample_index, sample in enumerate(validation_samples):
@@ -704,17 +707,17 @@ def capture_mlp(
                 raise ValueError(f"Layer {mapping.layer}: Validation selected-row offsets are not contiguous")
             val_sample_manifest.append(dict(sample))
             offset += int(sample["length"])
-        cal_c = torch.cat(c_chunks, dim=0).contiguous()
+        cal_c = torch.cat(c_chunks, dim=0).contiguous() if c_chunks else None
         cal_d = torch.cat(d_chunks, dim=0).contiguous() if "D" in mapping_types else None
         val_pre = torch.cat(val_chunks, dim=0).contiguous()
-        if cal_c.dtype != torch.bfloat16 or (cal_d is not None and cal_d.dtype != torch.bfloat16):
+        if (cal_c is not None and cal_c.dtype != torch.bfloat16) or (cal_d is not None and cal_d.dtype != torch.bfloat16):
             raise ValueError(f"Layer {mapping.layer}: Calibration activations must be BF16")
-        if not torch.isfinite(cal_c).all() or (cal_d is not None and not torch.isfinite(cal_d).all()) or not torch.isfinite(val_pre).all():
+        if (cal_c is not None and not torch.isfinite(cal_c).all()) or (cal_d is not None and not torch.isfinite(cal_d).all()) or not torch.isfinite(val_pre).all():
             raise ValueError(f"Layer {mapping.layer}: nonfinite captured MLP activations")
         cal_rows = selection["budget"]
         if val_pre.shape != (validation_selection["budget"], mapping.hidden_size):
             raise ValueError(f"Layer {mapping.layer}: Validation shape differs from the selected row budget")
-        if cal_c.shape != (cal_rows, mapping.hidden_size):
+        if cal_c is not None and cal_c.shape != (cal_rows, mapping.hidden_size):
             raise ValueError(f"Layer {mapping.layer}: C rows {tuple(cal_c.shape)} != ({cal_rows}, {mapping.hidden_size})")
         if cal_d is not None and cal_d.shape != (cal_rows, mapping.intermediate_size):
             raise ValueError(f"Layer {mapping.layer}: D rows {tuple(cal_d.shape)} != ({cal_rows}, {mapping.intermediate_size})")
@@ -724,15 +727,16 @@ def capture_mlp(
             "mapping": mapping.metadata(),
             "mapping_types": list(mapping_types),
             "weight_hashes": weight_hashes[mapping.key],
-            "calibration_c": cal_c,
             "validation_pre_norm": val_pre,
             "calibration_samples": cal_samples,
             "validation_samples": val_sample_manifest,
             "hashes": {
-                "calibration_c": tensor_hash(cal_c),
                 "validation_pre_norm": tensor_hash(val_pre),
             },
         }
+        if cal_c is not None:
+            payload["calibration_c"] = cal_c
+            payload["hashes"]["calibration_c"] = tensor_hash(cal_c)
         if cal_d is not None:
             payload["calibration_d"] = cal_d
             payload["hashes"]["calibration_d"] = tensor_hash(cal_d)
@@ -745,7 +749,7 @@ def capture_mlp(
             "mapping_types": list(mapping_types),
             "weight_hashes": weight_hashes[mapping.key],
             "hashes": payload["hashes"],
-            "calibration_rows": len(cal_c),
+            "calibration_rows": cal_rows,
             "validation_rows": len(val_pre),
         }
         del c_chunks, d_chunks, val_chunks, cal_c, cal_d, val_pre, payload
@@ -773,6 +777,8 @@ def main():
     parser.add_argument("--device-map", choices=("auto_offload", "auto"), default="auto_offload")
     parser.add_argument("--offload-dir", type=Path, help="Fresh dedicated directory; required for auto_offload")
     parser.add_argument("--max-memory", help="Optional JSON object passed to the HF loader")
+    parser.add_argument("--calibration-tokens", type=int)
+    parser.add_argument("--validation-tokens", type=int)
     parser.add_argument("--tokens", type=int, default=2048, help="Maximum rows per split; divided evenly across the four tasks and limited by the smallest task")
     parser.add_argument("--task-map", type=Path, help="Optional JSON sample_id-to-task_type mapping when prepared metadata is insufficient")
     parser.add_argument("--experiment-split", type=Path, help="Experiment-only Validation repartition manifest; borrows General/LongText docs into C/D Calibration")
@@ -812,6 +818,7 @@ def main():
         offload_dir=args.offload_dir,
         max_memory=args.max_memory,
         tokens=args.tokens,
+        calibration_tokens=args.calibration_tokens, validation_tokens=args.validation_tokens,
         validation_cap=args.validation_cap,
         max_seq_len=args.max_seq_len,
         layers=args.layers,

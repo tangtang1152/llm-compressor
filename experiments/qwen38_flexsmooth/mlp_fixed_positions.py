@@ -200,3 +200,18 @@ def fixed_position_selection(
         ],
     }
     return selection, selected_samples, positions_by_sample
+
+
+def fixed_budget_payload(payload, budget):
+    """Choose an existing frozen tier, preserving original window order."""
+    if budget == payload["medium_budget"]:
+        return payload
+    if budget != payload["small_budget"]:
+        raise ValueError(f"No frozen positions for requested budget {budget}")
+    return {
+        **payload, "medium_budget": budget,
+        "task_medium_counts": payload["task_small_counts"],
+        "samples": [dict(row, medium_positions=row["small_positions"],
+                         medium_global_positions=row["small_global_positions"])
+                    for row in payload["samples"]],
+    }
