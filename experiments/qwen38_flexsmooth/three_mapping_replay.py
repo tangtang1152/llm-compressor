@@ -100,8 +100,13 @@ def groups(layer):
     return ("A", "B", "D") if layer in ATTENTION else ("D",)
 
 
-def search(root, selection, identity, model, layer, group):
-    path = root/group/"search"/f"layer-{layer:02}.pt"
+def search(root, selection, identity, model, layer, group, proxy=None, output_root=None):
+    if proxy is None:
+        proxy = "MXFP4" if group == "D" else "MXFP8"
+    if proxy not in ("MXFP4", "MXFP8"):
+        raise ValueError(f"Unsupported attention proxy: {proxy}")
+    result_root = root if output_root is None else output_root
+    path = result_root/group/"search"/f"layer-{layer:02}.pt"
     if path.with_suffix(".json").exists():
         load_packet(path, identity)
         return
@@ -128,15 +133,37 @@ def search(root, selection, identity, model, layer, group):
                        v_weight=att.v_proj.weight.cpu(), v_bias=None if att.v_proj.bias is None else att.v_proj.bias.cpu())
         results = search_layer(mapping, payload, capture_sha=identity, checkpoint_root=path.parent,
                                source_hashes={"identity":identity}, search_config={"tokens":16384},
-                               device=DEV, cache_mib=2048, strategies=("B",), proxies=("MXFP8",), resume=True)
+                               device=DEV, batch=128, rows=256, cache_mib=2048, activation_cache=True,
+                               strategies=("B",), proxies=(proxy,), objectives=("W-only", "W+A"), resume=True)
     else:
-        obj = QwenObjective(xs[needed[0]], weights, DEV, 128, 256, cache_mib=2048)
-        proxy = "MXFP8" if group == "A" else "MXFP4"
+        obj = QwenObjective(xs[needed[0]], weights, DEV, 128, 256, cache_on=True, cache_mib=2048)
         results = {arm: obj.search(proxy, arm=="W+A") for arm in ARMS}
+        if group == "A" and proxy == "MXFP4":
+            results = {f"{proxy}/{arm}": run for arm, run in results.items()}
     if any(len(run["candidates"]) != 42 for run in results.values()):
         raise ValueError("Incomplete Search grid")
     atomic_torch_save(path, results)
     atomic_json(path.with_suffix(".json"), dict(identity=identity, sha256=file_sha256(path)))
+
+
+def _attention_proxy_runs(group, runs):
+    """Resolve the single proxy represented by an isolated attention Search packet."""
+    if group == "A":
+        if set(runs) == set(ARMS):
+            return "MXFP8", runs  # legacy joint-study packet
+        proxies = {key.split("/", 1)[0] for key in runs}
+        if len(proxies) != 1 or not proxies.issubset({"MXFP4", "MXFP8"}):
+            raise ValueError(f"Invalid QKV Search proxy keys: {sorted(runs)}")
+        proxy = proxies.pop()
+        arms = {arm: runs[f"{proxy}/{arm}"] for arm in ARMS}
+        return proxy, arms
+    if group == "B":
+        proxies = {key.split("/")[2] for key in runs
+                   if key.startswith("B/") and len(key.split("/")) == 4}
+        if len(proxies) != 1 or not proxies.issubset({"MXFP4", "MXFP8"}):
+            raise ValueError(f"Invalid V/O Search proxy keys: {sorted(runs)}")
+        return proxies.pop(), runs
+    raise ValueError(f"Not an attention mapping: {group}")
 
 
 def evaluators(model, layer, group, runs):
@@ -157,12 +184,13 @@ def evaluators(model, layer, group, runs):
     if group == "A":
         base = core.snapshot_attention_weights(att)
         variants = {}
+        proxy, arm_runs = _attention_proxy_runs("A", runs)
         for mode in core.build_block_modes():
-            if mode.proxy != "MXFP8":
+            if mode.proxy != proxy:
                 continue
             arm = mode.objective or "NoSmooth"
-            scale = runs[arm]["scale"].cpu().to(torch.bfloat16) if mode.smooth else torch.ones(base["q_proj"].shape[1],dtype=torch.bfloat16)
-            v = {key: qdq((w*scale if key in core.QKV and mode.smooth else w).to(DEV),"MXFP8") for key,w in base.items()}
+            scale = arm_runs[arm]["scale"].cpu().to(torch.bfloat16) if mode.smooth else torch.ones(base["q_proj"].shape[1],dtype=torch.bfloat16)
+            v = {key: qdq((w*scale if key in core.QKV and mode.smooth else w).to(DEV),proxy) for key,w in base.items()}
             variants[arm] = (mode,scale,v)
         def prepare(packet, gate):
             x = packet["qkv"]
@@ -171,16 +199,17 @@ def evaluators(model, layer, group, runs):
                 a:partial(core.quantized_block_forward,att,x,*v,*ctx,qdq,DEV) for a,v in variants.items()}
         return {"qkv":prepare}
 
+    proxy, _ = _attention_proxy_runs("B", runs)
     mapping = _resolve_mapping(layer,lang.config,att)
     att32 = copy.deepcopy(att).float()
     lang32 = SimpleNamespace(config=lang.config,rotary_emb=copy.deepcopy(lang.rotary_emb).float())
     def setup(scope):
         variants, gates = {}, {}
         for a in ("NoSmooth",*ARMS):
-            run = runs.get(f"B/{scope}/MXFP8/{a}")
+            run = None if a == "NoSmooth" else runs[f"B/{scope}/{proxy}/{a}"]
             so = run["output_scale"] if run else torch.ones(mapping.query_width)
             sv = run["value_scale"] if run else torch.ones(att.v_proj.out_features)
-            variants[a] = ov._build_quantized_weights(att,mapping,so,sv,"MXFP8",DEV)
+            variants[a] = ov._build_quantized_weights(att,mapping,so,sv,proxy,DEV)
             if run:
                 gates[a] = ov._build_transformed_weights(att32,mapping,so,sv,DEV,torch.float32)
         def prepare(packet, gate):
@@ -194,18 +223,19 @@ def evaluators(model, layer, group, runs):
                     if scores(ref,ov._fp32_ov_forward(att32,z,ctx32,v,DEV))["nrmse"] > ov.FP32_EQUIVALENCE_NRMSE_TOLERANCE:
                         raise ValueError("OV FP32 transform equivalence failed")
             return core.bf16_block_reference(att,x,*ctx,DEV), {
-                a:partial(ov._quantized_ov_forward,att,x,ctx,v,"MXFP8",DEV,Counter()) for a,v in variants.items()}
+                a:partial(ov._quantized_ov_forward,att,x,ctx,v,proxy,DEV,Counter()) for a,v in variants.items()}
         return prepare
     return {s:setup(s) for s in ("o-only","v-plus-o")}
 
 
-def evaluate(root, selection, identity, model, layer, group, stage, card):
-    result = root/group/stage/f"layer-{layer:02}.json"
+def evaluate(root, selection, identity, model, layer, group, stage, card, output_root=None):
+    result_root = root if output_root is None else output_root
+    result = result_root/group/stage/f"layer-{layer:02}.json"
     if result.exists():
         if json.loads(result.read_text())["identity"] != identity:
             raise ValueError("Result provenance mismatch")
         return
-    runs = load_packet(root/group/"search"/f"layer-{layer:02}.pt",identity)
+    runs = load_packet(result_root/group/"search"/f"layer-{layer:02}.pt",identity)
     scopes = evaluators(model,layer,group,runs)
     rows = []
     measured = set()
@@ -226,8 +256,9 @@ def evaluate(root, selection, identity, model, layer, group, stage, card):
                 rows[-1]["extra_activation_operations_WA_vs_Wonly"] = 0
                 if group == "A":
                     x = packet["qkv"]
-                    modes = {m.objective:m for m in core.build_block_modes() if m.proxy=="MXFP8" and m.smooth}
-                    prep = [partial(core.prepare_qkv_activation,x,modes[a],runs[a]["scale"],qdq,DEV) for a in ARMS]
+                    proxy, arm_runs = _attention_proxy_runs("A", runs)
+                    modes = {m.objective:m for m in core.build_block_modes() if m.proxy==proxy and m.smooth}
+                    prep = [partial(core.prepare_qkv_activation,x,modes[a],arm_runs[a]["scale"],qdq,DEV) for a in ARMS]
                     rows[-1]["activation_preparation"] = benchmark(prep,npu_timer)
             else:
                 indices = torch.tensor(window["positions"], device=DEV)
